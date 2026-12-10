@@ -1,1 +1,10 @@
 CVE-2020-8559
+
+# CVE-2026-97050 affects the JSON v2 decoder. The Trivy workflow builds
+# nfsplugin with Go 1.26.12 and without GOEXPERIMENT=jsonv2, so the affected
+# decoder is not compiled in. Trivy reports the stdlib version without
+# distinguishing this experimental code path.
+# https://pkg.go.dev/vuln/GO-2026-7038
+# Reassess before enabling jsonv2 or upgrading Go; this exception expires
+# after one month to avoid masking a future affected build.
+CVE-2026-97050 exp:2027-01-10
