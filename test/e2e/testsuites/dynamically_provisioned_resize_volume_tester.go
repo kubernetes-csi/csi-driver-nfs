@@ -22,7 +22,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kubernetes-csi/csi-driver-nfs/test/e2e/driver"
+	"github.com/kubernetes-csi/csi-driver-nfs/v4/test/e2e/driver"
 	"github.com/onsi/ginkgo/v2"
 
 	v1 "k8s.io/api/core/v1"
