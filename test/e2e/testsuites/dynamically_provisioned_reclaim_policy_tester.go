@@ -19,8 +19,8 @@ package testsuites
 import (
 	"context"
 
-	"github.com/kubernetes-csi/csi-driver-nfs/pkg/nfs"
-	"github.com/kubernetes-csi/csi-driver-nfs/test/e2e/driver"
+	"github.com/kubernetes-csi/csi-driver-nfs/v4/pkg/nfs"
+	"github.com/kubernetes-csi/csi-driver-nfs/v4/test/e2e/driver"
 
 	v1 "k8s.io/api/core/v1"
 	clientset "k8s.io/client-go/kubernetes"
