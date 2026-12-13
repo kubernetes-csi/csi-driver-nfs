@@ -1,6 +1,6 @@
 module github.com/kubernetes-csi/csi-driver-nfs/v4
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/container-storage-interface/spec v1.11.0
