@@ -86,7 +86,7 @@ configvar CSI_PROW_BUILD_PLATFORMS "linux amd64 amd64; linux ppc64le ppc64le -pp
 # which is disabled with GOFLAGS=-mod=vendor).
 configvar GOFLAGS_VENDOR "$( [ -d vendor ] && echo '-mod=vendor' )" "Go flags for using the vendor directory"
 
-configvar CSI_PROW_GO_VERSION_BUILD "1.26.11" "Go version for building the component" # depends on component's source code
+configvar CSI_PROW_GO_VERSION_BUILD "1.26.12" "Go version for building the component" # depends on component's source code
 configvar CSI_PROW_GO_VERSION_E2E "" "override Go version for building the Kubernetes E2E test suite" # normally doesn't need to be set, see install_e2e
 configvar CSI_PROW_GO_VERSION_SANITY "${CSI_PROW_GO_VERSION_BUILD}" "Go version for building the csi-sanity test suite" # depends on CSI_PROW_SANITY settings below
 configvar CSI_PROW_GO_VERSION_KIND "${CSI_PROW_GO_VERSION_BUILD}" "Go version for building 'kind'" # depends on CSI_PROW_KIND_VERSION below
@@ -418,21 +418,32 @@ die () {
     exit 1
 }
 
+# Check whether the Go version in $1 (like "go1.21.3") is at least $2 (like "1.21").
+go_version_at_least () {
+    printf '%s\n%s\n' "$2" "${1#go}" | sort -V -C
+}
+
 # Ensure we use the desired version of the Go tools, then run command given as argument.
-# Empty parameter uses the already installed Go. In Prow, that version is kept up-to-date by
-# bumping the container image regularly.
+# Empty parameter uses the already installed Go, unless the module requires a newer one.
+# In Prow, that version is kept up-to-date by bumping the container image regularly.
 run_with_go () {
-    local version
-    version="$1"
+    local version requested selected
+    requested="$1"
     shift
 
-    if [ "$version" ]; then
-        version=go$version
-        if [ "$(GOTOOLCHAIN=$version go version | cut -d' ' -f3)" != "$version" ]; then
+    if [ "$requested" ]; then
+        # The configured version is the minimum: when the module requires a newer
+        # toolchain (go.mod "go" or "toolchain" line), Go downloads and uses that one instead.
+        # That keeps CI in sync with each repo's go.mod without having to bump the version here in lockstep.
+        version=go$requested+auto
+        # Verify the switch. Also catches Go < 1.21, which ignores GOTOOLCHAIN.
+        selected="$(GOTOOLCHAIN=$version go env GOVERSION)" ||
+            die "cannot download Go $requested, check network access"
+        if ! go_version_at_least "$selected" "$requested"; then
             die "Please install Go 1.21+"
         fi
     else
-        version=local
+        version=auto
     fi
     # Set GOMODCACHE to make sure Kubernetes does not need to download again.
     GOTOOLCHAIN=$version GOMODCACHE="$(go env GOMODCACHE)" run "$@"
