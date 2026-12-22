@@ -420,7 +420,7 @@ die () {
 
 # Check whether the Go version in $1 (like "go1.21.3") is at least $2 (like "1.21").
 go_version_at_least () {
-    printf '%s\n%s\n' "$2" "${1#go}" | sort -V -C
+    printf '%s\n%s\n' "$2" "${1#go}" | sort -V -c >/dev/null 2>&1
 }
 
 # Ensure we use the desired version of the Go tools, then run command given as argument.
