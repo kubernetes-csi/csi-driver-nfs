@@ -180,6 +180,18 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
+	// Validate clone topology before even mounting the destination export.
+	isVolumeClone := req.GetVolumeContentSource().GetVolume() != nil
+	if isVolumeClone {
+		srcVol, err := getNfsVolFromID(req.GetVolumeContentSource().GetVolume().GetVolumeId())
+		if err != nil {
+			return nil, status.Error(codes.NotFound, err.Error())
+		}
+		if err := validateCloneMounts(srcVol, nfsVol, req.GetVolumeCapabilities()); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid clone mounts: %v", err)
+		}
+	}
+
 	volCap := getVolumeCapabilityFromSecret(name, req.GetSecrets())
 	if len(req.GetVolumeCapabilities()) > 0 {
 		volCap = req.GetVolumeCapabilities()[0]
@@ -195,7 +207,6 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	}()
 
 	// Volume clones create and update directories through confined handles.
-	isVolumeClone := req.GetVolumeContentSource().GetVolume() != nil
 	// Create subdirectory under base-dir
 	internalVolumePath, err := getInternalVolumePath(cs.Driver.workingMountDir, nfsVol)
 	if err != nil {
@@ -699,6 +710,9 @@ func (cs *ControllerServer) copyFromVolumeWithOptions(ctx context.Context, req *
 	srcVol, err := getNfsVolFromID(req.GetVolumeContentSource().GetVolume().GetVolumeId())
 	if err != nil {
 		return status.Error(codes.NotFound, err.Error())
+	}
+	if err := validateCloneMounts(srcVol, dstVol, req.GetVolumeCapabilities()); err != nil {
+		return status.Errorf(codes.InvalidArgument, "invalid clone mounts: %v", err)
 	}
 	srcMount, err := getInternalMountPath(cs.Driver.workingMountDir, srcVol)
 	if err != nil {
