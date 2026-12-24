@@ -19,6 +19,7 @@ limitations under the License.
 package nfs
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -276,15 +277,24 @@ func cloneRegular(ctx context.Context, src, dstDir *os.File, name string, st *un
 	// or remove a pre-existing destination entry.
 	defer cleanupCloneTemp(parent, tmp)
 	buf := make([]byte, 128*1024)
+	zero := make([]byte, len(buf))
+	var size int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		n, readErr := src.Read(buf)
 		if n > 0 {
-			if _, err := dst.Write(buf[:n]); err != nil {
+			// Seeking over zero blocks preserves holes without requiring NFS
+			// SEEK_DATA/SEEK_HOLE support. Truncate below retains a trailing hole.
+			if bytes.Equal(buf[:n], zero[:n]) {
+				if _, err := dst.Seek(int64(n), io.SeekCurrent); err != nil {
+					return err
+				}
+			} else if _, err := dst.Write(buf[:n]); err != nil {
 				return err
 			}
+			size += int64(n)
 		}
 		if readErr == io.EOF {
 			break
@@ -292,6 +302,9 @@ func cloneRegular(ctx context.Context, src, dstDir *os.File, name string, st *un
 		if readErr != nil {
 			return readErr
 		}
+	}
+	if err := dst.Truncate(size); err != nil {
+		return err
 	}
 	if err := cloneMetadata(dst, st); err != nil {
 		return err
