@@ -971,7 +971,8 @@ func TestCopyVolume(t *testing.T) {
 		cleanup   func() error
 	}{
 		{
-			desc: "copy volume from valid volume",
+			desc:      "copy volume from valid volume",
+			expectErr: runtime.GOOS != "linux",
 			req: &csi.CreateVolumeRequest{
 				Name: "snapshot-name",
 				VolumeContentSource: &csi.VolumeContentSource{
