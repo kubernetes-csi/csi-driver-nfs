@@ -28,6 +28,7 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+	"k8s.io/klog/v2"
 )
 
 // cloneVolume merges into an existing destination without removing unrelated
@@ -272,7 +273,7 @@ func cloneRegular(ctx context.Context, src, dstDir *os.File, name string, st *un
 	defer dst.Close()
 	// Only this temporary directory entry is removed on failure; never recurse
 	// or remove a pre-existing destination entry.
-	defer unix.Unlinkat(parent, tmp, 0)
+	defer cleanupCloneTemp(parent, tmp)
 	buf := make([]byte, 128*1024)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -301,6 +302,14 @@ func cloneRegular(ctx context.Context, src, dstDir *os.File, name string, st *un
 		return err
 	}
 	return unix.Renameat(parent, tmp, parent, name)
+}
+
+// Cleanup is best effort and must not hide the copy error. A successful rename
+// has already removed the temporary name, so ENOENT is expected in that case.
+func cleanupCloneTemp(parent int, name string) {
+	if err := unix.Unlinkat(parent, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		klog.Warningf("remove clone temporary entry: %v", err)
+	}
 }
 
 func cloneMetadata(dst *os.File, st *unix.Stat_t) error {
@@ -338,7 +347,7 @@ func cloneSymlink(ctx context.Context, srcFD int, dstDir *os.File, name string, 
 	if err := unix.Symlinkat(target, parent, tmp); err != nil {
 		return err
 	}
-	defer unix.Unlinkat(parent, tmp, 0)
+	defer cleanupCloneTemp(parent, tmp)
 	fd, err := unix.Openat(parent, tmp, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return err
