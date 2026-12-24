@@ -194,34 +194,42 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		}
 	}()
 
+	// Volume clones create and update directories through confined handles.
+	isVolumeClone := req.GetVolumeContentSource().GetVolume() != nil
 	// Create subdirectory under base-dir
 	internalVolumePath, err := getInternalVolumePath(cs.Driver.workingMountDir, nfsVol)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "%v", err)
 	}
-	if err = os.MkdirAll(internalVolumePath, 0777); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to make subdirectory: %v", err)
-	}
+	if !isVolumeClone {
+		if err = os.MkdirAll(internalVolumePath, 0777); err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to make subdirectory: %v", err)
+		}
 
-	if mountPermissions > 0 {
-		// Reset directory permissions because of umask problems
-		if err := chmodIfPermissionMismatch(internalVolumePath, uint32(mountPermissions)); err != nil {
-			klog.Warningf("failed to chmod subdirectory: %v", err)
+		if mountPermissions > 0 {
+			// Reset directory permissions because of umask problems
+			if err := chmodIfPermissionMismatch(internalVolumePath, uint32(mountPermissions)); err != nil {
+				klog.Warningf("failed to chmod subdirectory: %v", err)
+			}
 		}
 	}
-
-	if req.GetVolumeContentSource() != nil {
+	if isVolumeClone {
+		if err := cs.copyFromVolumeWithOptions(ctx, req, nfsVol, cloneOptions{mode: uint32(mountPermissions), uid: uid, gid: gid}); err != nil {
+			return nil, err
+		}
+	} else if req.GetVolumeContentSource() != nil {
 		if err := cs.copyVolume(ctx, req, nfsVol); err != nil {
 			return nil, err
 		}
 	}
 
-	// Apply after copyVolume: cp -a / tar restore can overwrite the
-	// destination directory's owner with the source metadata.
-	if err := chownIfOwnerMismatch(internalVolumePath, uid, gid); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to chown subdirectory: %v", err)
+	// Apply after snapshot restore, which can overwrite the destination owner.
+	// Volume clones apply requested ownership through the destination handle.
+	if !isVolumeClone {
+		if err := chownIfOwnerMismatch(internalVolumePath, uid, gid); err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to chown subdirectory: %v", err)
+		}
 	}
-
 	setKeyValueInMap(parameters, paramSubDir, nfsVol.subDir)
 	return &csi.CreateVolumeResponse{
 		Volume: &csi.Volume{
@@ -684,21 +692,22 @@ func (cs *ControllerServer) copyFromSnapshot(ctx context.Context, req *csi.Creat
 }
 
 func (cs *ControllerServer) copyFromVolume(ctx context.Context, req *csi.CreateVolumeRequest, dstVol *nfsVolume) error {
+	return cs.copyFromVolumeWithOptions(ctx, req, dstVol, cloneOptions{uid: unsetOwner, gid: unsetOwner})
+}
+
+func (cs *ControllerServer) copyFromVolumeWithOptions(ctx context.Context, req *csi.CreateVolumeRequest, dstVol *nfsVolume, options cloneOptions) error {
 	srcVol, err := getNfsVolFromID(req.GetVolumeContentSource().GetVolume().GetVolumeId())
 	if err != nil {
 		return status.Error(codes.NotFound, err.Error())
 	}
-	srcVolPath, err := getInternalVolumePath(cs.Driver.workingMountDir, srcVol)
+	srcMount, err := getInternalMountPath(cs.Driver.workingMountDir, srcVol)
 	if err != nil {
 		return status.Errorf(codes.Internal, "%v", err)
 	}
-	// Note that the source path must include trailing '/.', can't use 'filepath.Join()' as it performs path cleaning
-	srcPath := fmt.Sprintf("%v/.", srcVolPath)
-	dstPath, err := getInternalVolumePath(cs.Driver.workingMountDir, dstVol)
+	dstMount, err := getInternalMountPath(cs.Driver.workingMountDir, dstVol)
 	if err != nil {
 		return status.Errorf(codes.Internal, "%v", err)
 	}
-	klog.V(2).Infof("copy volume from volume %v -> %v", srcPath, dstPath)
 
 	var volCap *csi.VolumeCapability
 	if len(req.GetVolumeCapabilities()) > 0 {
@@ -721,12 +730,10 @@ func (cs *ControllerServer) copyFromVolume(ctx context.Context, req *csi.CreateV
 		}
 	}()
 
-	// recursive 'cp' with '-a' to handle symlinks
-	out, err := exec.Command("cp", "-a", srcPath, dstPath).CombinedOutput()
-	if err != nil {
-		return status.Errorf(codes.Internal, "failed to copy volume %v: %v", err, string(out))
+	if err := cloneVolume(ctx, srcMount, srcVol.subDir, dstMount, dstVol.subDir, options); err != nil {
+		return status.Errorf(codes.Internal, "failed to copy volume: %v", err)
 	}
-	klog.V(2).Infof("copied %s -> %s", srcPath, dstPath)
+	klog.V(2).Infof("copied volume %s -> %s", srcVol.id, dstVol.id)
 	return nil
 }
 
