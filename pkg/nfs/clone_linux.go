@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -39,8 +40,10 @@ import (
 // directories, with symlink components refused, including the volume roots.
 // Mount paths must be driver-controlled. Files are published by rename, never
 // by truncating an existing inode (which could have hardlinks elsewhere).
-// Unlike cp -a, hardlinks are copied independently and ACLs/xattrs are not
-// preserved. Special files are rejected. No old destination data is cleaned up.
+// POSIX access/default ACLs are preserved; other xattrs and hardlink identity
+// are not. Symlink timestamps are omitted on kernels lacking AT_EMPTY_PATH
+// timestamp support. Special files are rejected. No old destination data is
+// cleaned up.
 func cloneVolume(ctx context.Context, srcMount, srcSubdir, dstMount, dstSubdir string, options cloneOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -63,8 +66,12 @@ func cloneVolume(ctx context.Context, srcMount, srcSubdir, dstMount, dstSubdir s
 }
 
 func openCloneDir(parent int, name string, create bool) (*os.File, error) {
+	return openCloneDirMode(parent, name, create, 0777)
+}
+
+func openCloneDirMode(parent int, name string, create bool, mode uint32) (*os.File, error) {
 	if create {
-		if err := unix.Mkdirat(parent, name, 0777); err != nil && !errors.Is(err, unix.EEXIST) {
+		if err := unix.Mkdirat(parent, name, mode); err != nil && !errors.Is(err, unix.EEXIST) {
 			return nil, err
 		}
 	}
@@ -89,10 +96,13 @@ func openCloneRootAvoiding(mount, subdir string, create bool, source *unix.Stat_
 	if subdir == "" || strings.HasPrefix(subdir, "/") {
 		return nil, fmt.Errorf("invalid clone subdirectory %q", subdir)
 	}
-	parts := strings.Split(subdir, "/")
-	for _, part := range parts {
+	var parts []string
+	for _, part := range strings.Split(subdir, "/") {
 		if part == ".." {
 			return nil, fmt.Errorf("invalid clone subdirectory %q", subdir)
+		}
+		if part != "" && part != "." {
+			parts = append(parts, part)
 		}
 	}
 	dir, err := openCloneDir(unix.AT_FDCWD, mount, false)
@@ -116,11 +126,14 @@ func openCloneRootAvoiding(mount, subdir string, create bool, source *unix.Stat_
 		dir.Close()
 		return nil, err
 	}
-	for _, part := range parts {
-		if part == "" || part == "." {
-			continue
+	for i, part := range parts {
+		mode := uint32(0777)
+		if i == len(parts)-1 {
+			// The volume root is private from creation, even under a default ACL.
+			// Generated parents must remain traversable for other volumes.
+			mode = 0700
 		}
-		next, err := openCloneDir(int(dir.Fd()), part, create)
+		next, err := openCloneDirMode(int(dir.Fd()), part, create, mode)
 		dir.Close()
 		if err != nil {
 			return nil, err
@@ -141,6 +154,19 @@ func sameCloneDirectory(a, b *unix.Stat_t) bool {
 func cloneDirectory(ctx context.Context, src, dst *os.File, options cloneOptions) error {
 	var dstRoot unix.Stat_t
 	if err := unix.Fstat(int(dst.Fd()), &dstRoot); err != nil {
+		return err
+	}
+	var srcRoot unix.Stat_t
+	if err := unix.Fstat(int(src.Fd()), &srcRoot); err != nil {
+		return err
+	}
+	if sameCloneDirectory(&srcRoot, &dstRoot) {
+		return fmt.Errorf("clone source and destination overlap")
+	}
+	// Restrict existing roots too, before publishing any entries. chmod masks
+	// named ACL entries as well. On failure, keep the root private; the final
+	// owner, ACL and mode are applied only after every entry has succeeded.
+	if err := unix.Fchmod(int(dst.Fd()), 0700); err != nil {
 		return err
 	}
 	return cloneDirectoryAvoiding(ctx, src, dst, options, &dstRoot)
@@ -192,7 +218,7 @@ func cloneDirectoryAvoiding(ctx context.Context, src, dst *os.File, options clon
 	if options.gid != unsetOwner {
 		st.Gid = uint32(options.gid)
 	}
-	return cloneMetadata(dst, &st)
+	return cloneMetadataFrom(src, dst, &st)
 }
 
 func cloneEntry(ctx context.Context, srcDir, dstDir *os.File, name string, dstRoot *unix.Stat_t) error {
@@ -306,7 +332,7 @@ func cloneRegular(ctx context.Context, src, dstDir *os.File, name string, st *un
 	if err := dst.Truncate(size); err != nil {
 		return err
 	}
-	if err := cloneMetadata(dst, st); err != nil {
+	if err := cloneMetadataFrom(src, dst, st); err != nil {
 		return err
 	}
 	if err := dst.Close(); err != nil {
@@ -326,8 +352,107 @@ func cleanupCloneTemp(parent int, name string) {
 	}
 }
 
-func cloneMetadata(dst *os.File, st *unix.Stat_t) error {
+const (
+	cloneAccessACL  = "system.posix_acl_access"
+	cloneDefaultACL = "system.posix_acl_default"
+)
+
+// Read through the same descriptor used to copy data. No pathname lookup can
+// substitute an inode between the permission check and the ACL read. Linux's
+// xattr maximum also bounds memory if the source changes concurrently.
+func readCloneACL(fd int, name string) ([]byte, error) {
+	buf := make([]byte, 65536)
+	n, err := unix.Fgetxattr(fd, name, buf)
+	if errors.Is(err, unix.ENODATA) || errors.Is(err, unix.EOPNOTSUPP) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", name, err)
+	}
+	return buf[:n], nil
+}
+
+func writeCloneACL(fd int, name string, acl []byte) error {
+	if acl != nil {
+		// Do not ignore EOPNOTSUPP when the source actually has an ACL.
+		if err := unix.Fsetxattr(fd, name, acl, 0); err != nil {
+			return fmt.Errorf("preserve %s: %w", name, err)
+		}
+		return nil
+	}
+	// Remove inherited or pre-existing ACLs when the source has none.
+	err := unix.Fremovexattr(fd, name)
+	if errors.Is(err, unix.ENODATA) || errors.Is(err, unix.EOPNOTSUPP) {
+		return nil
+	}
+	return err
+}
+
+// Restrict the ACL before installing it: Fsetxattr changes permissions
+// immediately, so installing the original ACL and chmodding afterwards could
+// briefly exceed a requested root-mode override. Match chmod's ACL semantics:
+// update owner/mask/other, but retain named entries and the owning-group entry
+// whenever a mask is present.
+func cloneACLMode(acl []byte, mode uint32) error {
+	if acl == nil {
+		return nil
+	}
+	if len(acl) < 4 || (len(acl)-4)%8 != 0 || binary.LittleEndian.Uint32(acl[:4]) != 2 {
+		return fmt.Errorf("invalid POSIX access ACL")
+	}
+	hasMask := false
+	for i := 4; i < len(acl); i += 8 {
+		if binary.LittleEndian.Uint16(acl[i:]) == 0x10 {
+			hasMask = true
+		}
+	}
+	for i := 4; i < len(acl); i += 8 {
+		var perm uint32
+		switch binary.LittleEndian.Uint16(acl[i:]) {
+		case 0x01:
+			perm = mode >> 6
+		case 0x04:
+			if hasMask {
+				continue
+			}
+			perm = mode >> 3
+		case 0x10:
+			perm = mode >> 3
+		case 0x20:
+			perm = mode
+		default:
+			continue
+		}
+		binary.LittleEndian.PutUint16(acl[i+2:], uint16(perm&7))
+	}
+	return nil
+}
+
+func cloneMetadataFrom(src, dst *os.File, st *unix.Stat_t) (retErr error) {
+	access, err := readCloneACL(int(src.Fd()), cloneAccessACL)
+	if err != nil {
+		return err
+	}
+	if err := cloneACLMode(access, st.Mode); err != nil {
+		return err
+	}
+	var defaultACL []byte
+	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		defaultACL, err = readCloneACL(int(src.Fd()), cloneDefaultACL)
+		if err != nil {
+			return err
+		}
+	}
 	fd := int(dst.Fd())
+	// Applying an ACL can change mode bits. If any final metadata operation
+	// fails, mask access again rather than leaving a partially opened root.
+	defer func() {
+		if retErr != nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+			if err := unix.Fchmod(fd, 0700); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("restrict failed clone: %w", err))
+			}
+		}
+	}()
 	var current unix.Stat_t
 	if err := unix.Fstat(fd, &current); err != nil {
 		return err
@@ -337,10 +462,22 @@ func cloneMetadata(dst *os.File, st *unix.Stat_t) error {
 			return err
 		}
 	}
-	if err := unix.Fchmod(fd, st.Mode&07777); err != nil {
+	// Timestamps come before permissions, so a failed timestamp operation
+	// cannot leave a destination root with its final public mode.
+	if err := cloneTimes(fd, st, false, unix.UtimesNanoAt); err != nil {
 		return err
 	}
-	return cloneTimes(fd, st, false, unix.UtimesNanoAt)
+	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+		if err := writeCloneACL(fd, cloneDefaultACL, defaultACL); err != nil {
+			return err
+		}
+	}
+	if err := writeCloneACL(fd, cloneAccessACL, access); err != nil {
+		return err
+	}
+	// The ACL already has the final permission mask. Apply special mode bits
+	// and handle files with no extended ACL without any broader interim mode.
+	return unix.Fchmod(fd, st.Mode&07777)
 }
 
 // Linux before 5.8 rejects AT_EMPTY_PATH for utimensat. Regular-file and
