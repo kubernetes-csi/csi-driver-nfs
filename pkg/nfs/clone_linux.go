@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -326,7 +327,40 @@ func cloneMetadata(dst *os.File, st *unix.Stat_t) error {
 	if err := unix.Fchmod(fd, st.Mode&07777); err != nil {
 		return err
 	}
-	return unix.UtimesNanoAt(fd, "", []unix.Timespec{st.Atim, st.Mtim}, unix.AT_EMPTY_PATH)
+	return cloneTimes(fd, st, false, unix.UtimesNanoAt)
+}
+
+// Linux before 5.8 rejects AT_EMPTY_PATH for utimensat. Regular-file and
+// directory fds can instead be reached through the kernel's procfs magic link,
+// which refers to the pinned inode even after rename/unlink. Never fall back to
+// a volume pathname. Symlink O_PATH fds cannot safely use that technique: on
+// old kernels omit only their timestamps, never follow the symlink's target.
+func cloneTimes(fd int, st *unix.Stat_t, symlink bool, utimes func(int, string, []unix.Timespec, int) error) error {
+	flags := unix.AT_EMPTY_PATH
+	if symlink {
+		flags |= unix.AT_SYMLINK_NOFOLLOW
+	}
+	times := []unix.Timespec{st.Atim, st.Mtim}
+	err := utimes(fd, "", times, flags)
+	if !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EOPNOTSUPP) {
+		return err
+	}
+	if symlink {
+		return nil
+	}
+	proc, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(proc)
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(proc, &fs); err != nil {
+		return err
+	}
+	if fs.Type != unix.PROC_SUPER_MAGIC {
+		return fmt.Errorf("clone timestamps require procfs on this kernel")
+	}
+	return utimes(proc, strconv.Itoa(fd), times, 0)
 }
 
 func cloneSymlink(ctx context.Context, srcFD int, dstDir *os.File, name string, st *unix.Stat_t) error {
@@ -365,7 +399,7 @@ func cloneSymlink(ctx context.Context, srcFD int, dstDir *os.File, name string, 
 			return err
 		}
 	}
-	if err := unix.UtimesNanoAt(fd, "", []unix.Timespec{st.Atim, st.Mtim}, unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := cloneTimes(fd, st, true, unix.UtimesNanoAt); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
