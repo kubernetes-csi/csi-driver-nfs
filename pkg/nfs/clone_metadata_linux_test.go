@@ -199,18 +199,32 @@ func TestCloneDotRootDoesNotRestrictAncestor(t *testing.T) {
 }
 
 func TestCloneACLWriteFailsClosed(t *testing.T) {
-	// /dev/null does not support access ACLs. A source ACL must not silently
-	// become mode-only permissions on a destination lacking ACL support.
-	dst, err := os.OpenFile("/dev/null", os.O_WRONLY, 0)
+	// procfs does not support POSIX ACLs. Unlike /dev/null (which may live
+	// on ACL-capable tmpfs), this must reject a valid ACL even as root.
+	// A source ACL must not become mode-only destination permissions.
+	dst, err := os.Open("/proc/self/status")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer dst.Close()
-	if err := writeCloneACL(int(dst.Fd()), cloneAccessACL, cloneTestACL()); err == nil {
-		t.Fatal("silently dropped an ACL unsupported by the destination")
+	for _, name := range []string{cloneAccessACL, cloneDefaultACL} {
+		t.Run(name, func(t *testing.T) {
+			acl := cloneTestACL()
+			// Verify the fixture exercises unsupported ACL writes, rather
+			// than merely failing due to permissions or malformed input.
+			if err := unix.Fsetxattr(int(dst.Fd()), name, acl, 0); !errors.Is(err, unix.EOPNOTSUPP) {
+				t.Fatalf("fixture must reject ACL with EOPNOTSUPP, got %v", err)
+			}
+			if err := writeCloneACL(int(dst.Fd()), name, acl); !errors.Is(err, unix.EOPNOTSUPP) {
+				t.Fatalf("must propagate unsupported ACL write, got %v", err)
+			}
+			if err := writeCloneACL(int(dst.Fd()), name, nil); err != nil {
+				t.Fatalf("absent source ACL must not require destination ACL support: %v", err)
+			}
+		})
 	}
-	if _, err := readCloneACL(-1, cloneAccessACL); err == nil {
-		t.Fatal("silently dropped an ACL read error")
+	if _, err := readCloneACL(-1, cloneAccessACL); !errors.Is(err, unix.EBADF) {
+		t.Fatalf("must propagate ACL read error, got %v", err)
 	}
 }
 
