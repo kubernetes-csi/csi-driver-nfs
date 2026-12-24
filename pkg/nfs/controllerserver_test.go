@@ -977,7 +977,7 @@ func TestCopyVolume(t *testing.T) {
 				VolumeContentSource: &csi.VolumeContentSource{
 					Type: &csi.VolumeContentSource_Volume{
 						Volume: &csi.VolumeContentSource_VolumeSource{
-							VolumeId: "nfs-server.default.svc.cluster.local#share#subdir#src-pv-name",
+							VolumeId: "nfs-server.default.svc.cluster.local#share#source-subdir#src-pv-name",
 						},
 					},
 				},
@@ -989,7 +989,7 @@ func TestCopyVolume(t *testing.T) {
 				subDir:  "subdir",
 				uuid:    "dst-pv-name",
 			},
-			prepare: func() error { return os.MkdirAll("/tmp/src-pv-name/subdir", 0777) },
+			prepare: func() error { return os.MkdirAll("/tmp/src-pv-name/source-subdir", 0777) },
 			cleanup: func() error { return os.RemoveAll("/tmp/src-pv-name") },
 		},
 		{
