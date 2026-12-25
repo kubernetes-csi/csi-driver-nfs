@@ -122,7 +122,12 @@ func TestCloneRejectsNestedDestinationAncestorDescriptors(t *testing.T) {
 			dst := ancestors[index]
 			before := stat(dst)
 			dstRoot := stat(open(destination))
-			err := cloneDirectoryAvoiding(context.Background(), open(child), dst, cloneTestOptions(), &dstRoot, ancestorStats)
+			proc, err := openCloneProc("/proc/self/fd")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(proc)
+			err = cloneDirectoryAvoiding(context.Background(), open(child), dst, cloneTestOptions(), proc, &dstRoot, ancestorStats)
 			if err == nil || !strings.Contains(err.Error(), "overlap") {
 				t.Fatalf("expected nested destination overlap error, got %v", err)
 			}
