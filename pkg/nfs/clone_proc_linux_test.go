@@ -32,7 +32,7 @@ import (
 func TestCloneProcPreflight(t *testing.T) {
 	for _, existing := range []bool{false, true} {
 		for _, directoryOnly := range []bool{false, true} {
-			for _, invalid := range []string{"missing", "nonproc"} {
+			for _, invalid := range []string{"missing", "nonproc", "attr", "fdinfo"} {
 				t.Run(fmt.Sprintf("existing=%t/directory-only=%t/%s", existing, directoryOnly, invalid), func(t *testing.T) {
 					mount := t.TempDir()
 					if err := os.Mkdir(filepath.Join(mount, "src"), 0755); err != nil {
@@ -49,8 +49,17 @@ func TestCloneProcPreflight(t *testing.T) {
 						}
 					}
 					procPath := filepath.Join(mount, "missing")
-					if invalid == "nonproc" {
+					switch invalid {
+					case "nonproc":
 						procPath = mount
+					case "attr", "fdinfo":
+						procPath = filepath.Join("/proc/self", invalid)
+					}
+					var before unix.Stat_t
+					if existing {
+						if err := unix.Stat(dst, &before); err != nil {
+							t.Fatal(err)
+						}
 					}
 					if err := cloneVolumeFromProc(context.Background(), mount, "src", mount, "dst", cloneTestOptions(), procPath); err == nil {
 						t.Fatal("clone succeeded without procfs")
@@ -67,6 +76,13 @@ func TestCloneProcPreflight(t *testing.T) {
 					}
 					if st.Mode().Perm() != 0751 {
 						t.Fatalf("existing root mode changed: %v", st.Mode())
+					}
+					var after unix.Stat_t
+					if err := unix.Stat(dst, &after); err != nil {
+						t.Fatal(err)
+					}
+					if before.Dev != after.Dev || before.Ino != after.Ino || before.Mode != after.Mode || before.Uid != after.Uid || before.Gid != after.Gid || before.Mtim != after.Mtim || before.Ctim != after.Ctim {
+						t.Fatalf("existing root metadata changed: before=%+v after=%+v", before, after)
 					}
 					cloneTestRead(t, filepath.Join(dst, "retained"), "keep")
 					entries, err := os.ReadDir(dst)
