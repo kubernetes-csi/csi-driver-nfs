@@ -496,6 +496,15 @@ func TestControllerGetCapabilities(t *testing.T) {
 	}
 
 	for _, test := range cases {
+		if runtime.GOOS != "linux" {
+			var capabilities []*csi.ControllerServiceCapability
+			for _, capability := range test.resp.Capabilities {
+				if capability.GetRpc().GetType() != csi.ControllerServiceCapability_RPC_CLONE_VOLUME {
+					capabilities = append(capabilities, capability)
+				}
+			}
+			test.resp.Capabilities = capabilities
+		}
 		t.Run(test.desc, func(t *testing.T) {
 			// Setup
 			cs := initTestController(t)

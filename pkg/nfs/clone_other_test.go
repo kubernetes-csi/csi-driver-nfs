@@ -24,6 +24,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/container-storage-interface/spec/lib/go/csi"
 )
 
 func TestCloneVolumeUnsupportedPlatform(t *testing.T) {
@@ -34,5 +36,18 @@ func TestCloneVolumeUnsupportedPlatform(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "dst")); !os.IsNotExist(err) {
 		t.Fatalf("unsupported clone created destination: %v", err)
+	}
+}
+
+func TestUnsupportedCloneCapabilityNotAdvertised(t *testing.T) {
+	cs := initTestController(t)
+	response, err := cs.ControllerGetCapabilities(context.Background(), &csi.ControllerGetCapabilitiesRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, capability := range response.GetCapabilities() {
+		if capability.GetRpc().GetType() == csi.ControllerServiceCapability_RPC_CLONE_VOLUME {
+			t.Fatal("unsupported platform advertised CLONE_VOLUME")
+		}
 	}
 }
