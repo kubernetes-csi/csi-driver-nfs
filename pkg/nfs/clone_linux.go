@@ -366,6 +366,29 @@ func openCloneProc(procPath string) (int, error) {
 		unix.Close(proc)
 		return -1, fmt.Errorf("clones require procfs")
 	}
+	// Other procfs directories (for example attr and fdinfo) have the same
+	// filesystem type but cannot reopen descriptors. Probe our own live fd:
+	// a real fd directory must reopen this exact directory, not a proc entry
+	// with a coincidentally matching numeric name.
+	probe, err := unix.Openat(proc, strconv.Itoa(proc), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		unix.Close(proc)
+		return -1, fmt.Errorf("procfs descriptor lookup unavailable: %w", err)
+	}
+	defer unix.Close(probe)
+	var expected, reopened unix.Stat_t
+	if err := unix.Fstat(proc, &expected); err != nil {
+		unix.Close(proc)
+		return -1, err
+	}
+	if err := unix.Fstat(probe, &reopened); err != nil {
+		unix.Close(proc)
+		return -1, err
+	}
+	if !sameCloneDirectory(&expected, &reopened) {
+		unix.Close(proc)
+		return -1, fmt.Errorf("procfs descriptor lookup returned a different directory")
+	}
 	return proc, nil
 }
 

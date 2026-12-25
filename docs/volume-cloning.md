@@ -28,9 +28,12 @@ using these operations, so clone retains its existing direct-copy semantics.
 
 Every Linux clone, **including a directory-only clone**, opens and verifies
 `/proc/self/fd` as procfs before creating destination directories or changing an
-existing destination root's mode. Missing or non-procfs paths fail closed without
-those destination mutations. The verified directory descriptor is retained for
-the entire clone and reused to reopen pinned regular source files. Each file's
+existing destination root's mode. Preflight also reopens its own live directory
+descriptor through the candidate proc directory and checks the reopened identity;
+filesystem type alone is insufficient (`/proc/self/attr` and `/proc/self/fdinfo`
+are also procfs). Missing, non-procfs, or unsuitable procfs directories fail closed
+without those destination mutations. The verified directory descriptor is retained
+for the entire clone and reused to reopen pinned regular source files. Each file's
 type and device/inode identity are checked before and after reopening. There is
 no source-path fallback. Preflight verifies this dependency, not every future
 I/O operation: permissions, descriptor limits or later I/O can still cause a
