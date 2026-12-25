@@ -970,6 +970,77 @@ func TestNewNFSVolume(t *testing.T) {
 	}
 }
 
+func TestCreateVolumeCloneFromExportRoot(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("volume cloning requires Linux")
+	}
+	workingDir := t.TempDir()
+	cs := initTestControllerWithOptions(&DriverOptions{WorkingMountDir: workingDir, MountPermissions: 0755})
+
+	// The fake mounter leaves local directories in place, so populate the
+	// source export at its internal mount path before issuing the request.
+	const sourceID = "test-server#source-export##source-uuid"
+	sourceRoot := filepath.Join(workingDir, "source-uuid")
+	if err := os.MkdirAll(filepath.Join(sourceRoot, "nested"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"root-file":                     "data at the export root",
+		filepath.Join("nested", "file"): "nested source data",
+	}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(sourceRoot, name), []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := &csi.CreateVolumeRequest{
+		Name: "destination-volume",
+		VolumeCapabilities: []*csi.VolumeCapability{{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+		}},
+		Parameters: map[string]string{
+			paramServer: testServer,
+			paramShare:  "destination-export",
+		},
+		VolumeContentSource: &csi.VolumeContentSource{
+			Type: &csi.VolumeContentSource_Volume{
+				Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: sourceID},
+			},
+		},
+	}
+	resp, err := cs.CreateVolume(context.Background(), req)
+	if err != nil {
+		t.Fatalf("CreateVolume from export root failed: %v", err)
+	}
+	if resp.GetVolume().GetContentSource().GetVolume().GetVolumeId() != sourceID {
+		t.Fatalf("unexpected clone content source: %v", resp)
+	}
+	if got := resp.GetVolume().GetVolumeContext()[paramSubDir]; got != req.Name {
+		t.Fatalf("destination subdirectory = %q, want %q", got, req.Name)
+	}
+	// An omitted destination subdirectory must still default to the volume
+	// name; only the empty SOURCE subdirectory denotes the export root.
+	destinationRoot := filepath.Join(workingDir, req.Name, req.Name)
+	for name, want := range files {
+		got, err := os.ReadFile(filepath.Join(destinationRoot, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("cloned %s = %q, want %q", name, got, want)
+		}
+	}
+	var mountedSources []string
+	for _, action := range cs.Driver.ns.mounter.(*mount.FakeMounter).GetLog() {
+		if action.Action == "mount" {
+			mountedSources = append(mountedSources, action.Source)
+		}
+	}
+	assert.Contains(t, mountedSources, "test-server:/source-export")
+	assert.Contains(t, mountedSources, "test-server:/destination-export")
+}
+
 func TestCopyVolume(t *testing.T) {
 	cases := []struct {
 		desc      string
