@@ -268,56 +268,6 @@ func TestCloneEmptyAndInvalidRoots(t *testing.T) {
 	}
 }
 
-func TestCloneRegularSubstitution(t *testing.T) {
-	for _, kind := range []string{"fifo", "symlink", "regular"} {
-		t.Run(kind, func(t *testing.T) {
-			mount := t.TempDir()
-			cloneTestWrite(t, filepath.Join(mount, "source"), "original")
-			dir, err := os.Open(mount)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer dir.Close()
-			var expected unix.Stat_t
-			if err := unix.Fstatat(int(dir.Fd()), "source", &expected, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Rename(filepath.Join(mount, "source"), filepath.Join(mount, "old")); err != nil {
-				t.Fatal(err)
-			}
-			switch kind {
-			case "fifo":
-				err = unix.Mkfifo(filepath.Join(mount, "source"), 0600)
-			case "symlink":
-				outside := filepath.Join(t.TempDir(), "sentinel")
-				cloneTestWrite(t, outside, "outside")
-				err = os.Symlink(outside, filepath.Join(mount, "source"))
-			case "regular":
-				err = os.WriteFile(filepath.Join(mount, "source"), []byte("replacement"), 0600)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			done := make(chan error, 1)
-			go func() {
-				f, _, err := openCloneRegular(int(dir.Fd()), "source", &expected)
-				if f != nil {
-					f.Close()
-				}
-				done <- err
-			}()
-			select {
-			case err := <-done:
-				if err == nil {
-					t.Fatal("accepted substituted source")
-				}
-			case <-time.After(time.Second):
-				t.Fatal("substitution blocked open")
-			}
-		})
-	}
-}
-
 // Cancel immediately after the first copy chunk, without relying on timing.
 type cloneCancelContext struct {
 	context.Context

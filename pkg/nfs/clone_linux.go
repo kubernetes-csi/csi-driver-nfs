@@ -42,8 +42,8 @@ import (
 // by truncating an existing inode (which could have hardlinks elsewhere).
 // POSIX access/default ACLs are preserved; other xattrs and hardlink identity
 // are not. Symlink timestamps are omitted on kernels lacking AT_EMPTY_PATH
-// timestamp support. Special files are rejected. No old destination data is
-// cleaned up.
+// timestamp support. Reading regular files requires /proc/self/fd on procfs.
+// Special files are rejected. No old destination data is cleaned up.
 func cloneVolume(ctx context.Context, srcMount, srcSubdir, dstMount, dstSubdir string, options cloneOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -307,9 +307,9 @@ func cloneEntry(ctx context.Context, srcDir, dstDir *os.File, name string, dstRo
 		defer dst.Close()
 		return cloneDirectoryAvoiding(ctx, src, dst, cloneOptions{uid: unsetOwner, gid: unsetOwner}, dstRoot, sourceAncestors)
 	case unix.S_IFREG:
-		// A concurrent replacement must still be a regular file and the same
-		// inode we inspected. NONBLOCK makes a substituted FIFO harmless.
-		src, opened, err := openCloneRegular(int(srcDir.Fd()), name, &st)
+		// Reopen the pinned inode, never the replaceable directory entry:
+		// even a nonblocking open of a substituted device can have side effects.
+		src, opened, err := openCloneRegular(fd, &st)
 		if err != nil {
 			return err
 		}
@@ -322,9 +322,38 @@ func cloneEntry(ctx context.Context, srcDir, dstDir *os.File, name string, dstRo
 	}
 }
 
-// openCloneRegular checks the descriptor, not a pathname stat followed by a read.
-func openCloneRegular(parent int, name string, expected *unix.Stat_t) (*os.File, *unix.Stat_t, error) {
-	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+// openCloneRegular validates the pinned descriptor before opening it for I/O.
+// Only verified procfs magic links can reopen an O_PATH fd without consulting
+// the source pathname. Fail closed if procfs is unavailable; O_NONBLOCK alone
+// cannot prevent side effects from opening a substituted device.
+func openCloneRegular(pinned int, expected *unix.Stat_t) (*os.File, *unix.Stat_t, error) {
+	return openCloneRegularFromProc(pinned, expected, "/proc/self/fd")
+}
+
+func openCloneRegularFromProc(pinned int, expected *unix.Stat_t, procPath string) (*os.File, *unix.Stat_t, error) {
+	var current unix.Stat_t
+	if err := unix.Fstat(pinned, &current); err != nil {
+		return nil, nil, err
+	}
+	if current.Mode&unix.S_IFMT != unix.S_IFREG || expected.Dev != current.Dev || expected.Ino != current.Ino {
+		return nil, nil, fmt.Errorf("source changed before opening regular file")
+	}
+	proc, err := unix.Open(procPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer unix.Close(proc)
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(proc, &fs); err != nil {
+		return nil, nil, err
+	}
+	if fs.Type != unix.PROC_SUPER_MAGIC {
+		return nil, nil, fmt.Errorf("clone regular files require procfs")
+	}
+	// Follow only the kernel-generated magic link for our still-open fd.
+	// The pinned descriptor cannot be substituted by a source rename/unlink.
+	name := strconv.Itoa(pinned)
+	fd, err := unix.Openat(proc, name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, err
 	}
