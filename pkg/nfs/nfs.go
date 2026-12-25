@@ -117,13 +117,20 @@ func NewDriver(options *DriverOptions) *Driver {
 		defaultOnDeletePolicy:        options.DefaultOnDeletePolicy,
 	}
 
-	n.AddControllerServiceCapabilities([]csi.ControllerServiceCapability_RPC_Type{
+	controllerCapabilities := []csi.ControllerServiceCapability_RPC_Type{
 		csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
 		csi.ControllerServiceCapability_RPC_SINGLE_NODE_MULTI_WRITER,
-		csi.ControllerServiceCapability_RPC_CLONE_VOLUME,
+	}
+	// Confined volume cloning is implemented only on Linux. Do not advertise
+	// support on platforms where every clone request is rejected.
+	if runtime.GOOS == "linux" {
+		controllerCapabilities = append(controllerCapabilities, csi.ControllerServiceCapability_RPC_CLONE_VOLUME)
+	}
+	controllerCapabilities = append(controllerCapabilities,
 		csi.ControllerServiceCapability_RPC_CREATE_DELETE_SNAPSHOT,
 		csi.ControllerServiceCapability_RPC_EXPAND_VOLUME,
-	})
+	)
+	n.AddControllerServiceCapabilities(controllerCapabilities)
 
 	n.AddNodeServiceCapabilities([]csi.NodeServiceCapability_RPC_Type{
 		csi.NodeServiceCapability_RPC_GET_VOLUME_STATS,
