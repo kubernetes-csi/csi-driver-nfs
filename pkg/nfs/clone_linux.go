@@ -93,12 +93,16 @@ func openCloneDir(parent int, name string, create bool) (*os.File, error) {
 }
 
 func openCloneDirMode(parent int, name string, create bool, mode uint32) (*os.File, error) {
+	return openCloneDirFlags(parent, name, create, mode, unix.O_RDONLY)
+}
+
+func openCloneDirFlags(parent int, name string, create bool, mode uint32, flags int) (*os.File, error) {
 	if create {
 		if err := unix.Mkdirat(parent, name, mode); err != nil && !errors.Is(err, unix.EEXIST) {
 			return nil, err
 		}
 	}
-	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := unix.Openat(parent, name, flags|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +139,10 @@ func openCloneRootWalk(mount, subdir string, create bool, source *unix.Stat_t, a
 			parts = append(parts, part)
 		}
 	}
-	dir, err := openCloneDir(unix.AT_FDCWD, mount, false)
+	// Traversal needs search permission, not permission to list the export.
+	// Keep O_PATH ancestors; obtain a normal fd only for the volume root,
+	// whose enumeration/ACL and metadata operations require one.
+	dir, err := openCloneDirFlags(unix.AT_FDCWD, mount, false, 0, unix.O_PATH)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +170,7 @@ func openCloneRootWalk(mount, subdir string, create bool, source *unix.Stat_t, a
 			// Generated parents must remain traversable for other volumes.
 			mode = 0700
 		}
-		next, err := openCloneDirMode(int(dir.Fd()), part, create, mode)
+		next, err := openCloneDirFlags(int(dir.Fd()), part, create, mode, unix.O_PATH)
 		if ancestors != nil {
 			*ancestors = append(*ancestors, dir)
 		} else {
@@ -178,7 +185,11 @@ func openCloneRootWalk(mount, subdir string, create bool, source *unix.Stat_t, a
 			return nil, err
 		}
 	}
-	return dir, nil
+	// Reopen the pinned directory itself, never its replaceable pathname.
+	// fchmod and the fd-based ACL calls do not work on an O_PATH handle.
+	root, err := openCloneDir(int(dir.Fd()), ".", false)
+	dir.Close()
+	return root, err
 }
 
 func sameCloneDirectory(a, b *unix.Stat_t) bool {
