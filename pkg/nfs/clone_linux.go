@@ -48,7 +48,13 @@ func cloneVolume(ctx context.Context, srcMount, srcSubdir, dstMount, dstSubdir s
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	src, err := openCloneRoot(srcMount, srcSubdir, false)
+	var sourceAncestors []*os.File
+	defer func() {
+		for _, ancestor := range sourceAncestors {
+			ancestor.Close()
+		}
+	}()
+	src, err := openCloneRootWalk(srcMount, srcSubdir, false, nil, &sourceAncestors)
 	if err != nil {
 		return fmt.Errorf("open clone source: %w", err)
 	}
@@ -62,6 +68,23 @@ func cloneVolume(ctx context.Context, srcMount, srcSubdir, dstMount, dstSubdir s
 		return fmt.Errorf("open clone destination: %w", err)
 	}
 	defer dst.Close()
+	var dstStat unix.Stat_t
+	if err := unix.Fstat(int(dst.Fd()), &dstStat); err != nil {
+		return err
+	}
+	// A destination alias can start above the source without its walk ever
+	// encountering the source root. Reject it before chmod or publishing data.
+	// Keep the source ancestors pinned until copying finishes so their inode
+	// identities cannot be recycled after a concurrent rename or removal.
+	for _, ancestor := range sourceAncestors {
+		var st unix.Stat_t
+		if err := unix.Fstat(int(ancestor.Fd()), &st); err != nil {
+			return err
+		}
+		if sameCloneDirectory(&st, &dstStat) {
+			return fmt.Errorf("clone source and destination overlap")
+		}
+	}
 	return cloneDirectory(ctx, src, dst, options)
 }
 
@@ -91,6 +114,13 @@ func openCloneRoot(mount, subdir string, create bool) (*os.File, error) {
 // share a superblock; lexical path comparisons do not. Separate NFS superblocks
 // (for example, with nosharecache) do not necessarily share this identity.
 func openCloneRootAvoiding(mount, subdir string, create bool, source *unix.Stat_t) (*os.File, error) {
+	return openCloneRootWalk(mount, subdir, create, source, nil)
+}
+
+// ancestors, when supplied, owns each traversed ancestor descriptor, including
+// on error. Only ancestors within the trusted mount are collected: never walk
+// upwards through ".." beyond that confinement boundary.
+func openCloneRootWalk(mount, subdir string, create bool, source *unix.Stat_t, ancestors *[]*os.File) (*os.File, error) {
 	// Do not clean away dot-dot before validation. Absolute subdirectories and
 	// traversal are never valid even if the final result would be inside mount.
 	if subdir == "" || strings.HasPrefix(subdir, "/") {
@@ -134,7 +164,11 @@ func openCloneRootAvoiding(mount, subdir string, create bool, source *unix.Stat_
 			mode = 0700
 		}
 		next, err := openCloneDirMode(int(dir.Fd()), part, create, mode)
-		dir.Close()
+		if ancestors != nil {
+			*ancestors = append(*ancestors, dir)
+		} else {
+			dir.Close()
+		}
 		if err != nil {
 			return nil, err
 		}
