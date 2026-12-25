@@ -744,7 +744,14 @@ func (cs *ControllerServer) copyFromVolumeWithOptions(ctx context.Context, req *
 		}
 	}()
 
-	if err := cloneVolume(ctx, srcMount, srcVol.subDir, dstMount, dstVol.subDir, options); err != nil {
+	// Static source volumes may refer to the export root with an empty
+	// subdirectory. Keep cloneVolume's strict root validation and normalize
+	// only the source; destination subdirectory semantics remain unchanged.
+	srcSubDir := srcVol.subDir
+	if srcSubDir == "" {
+		srcSubDir = "."
+	}
+	if err := cloneVolume(ctx, srcMount, srcSubDir, dstMount, dstVol.subDir, options); err != nil {
 		return status.Errorf(codes.Internal, "failed to copy volume: %v", err)
 	}
 	klog.V(2).Infof("copied volume %s -> %s", srcVol.id, dstVol.id)
