@@ -68,24 +68,18 @@ func cloneVolume(ctx context.Context, srcMount, srcSubdir, dstMount, dstSubdir s
 		return fmt.Errorf("open clone destination: %w", err)
 	}
 	defer dst.Close()
-	var dstStat unix.Stat_t
-	if err := unix.Fstat(int(dst.Fd()), &dstStat); err != nil {
-		return err
-	}
-	// A destination alias can start above the source without its walk ever
-	// encountering the source root. Reject it before chmod or publishing data.
-	// Keep the source ancestors pinned until copying finishes so their inode
-	// identities cannot be recycled after a concurrent rename or removal.
+	// Keep source ancestors pinned until copying finishes so their inode
+	// identities cannot be recycled. Carry their identities through recursion:
+	// a destination child can alias an ancestor even when the roots are disjoint.
+	ancestorStats := make([]unix.Stat_t, 0, len(sourceAncestors))
 	for _, ancestor := range sourceAncestors {
 		var st unix.Stat_t
 		if err := unix.Fstat(int(ancestor.Fd()), &st); err != nil {
 			return err
 		}
-		if sameCloneDirectory(&st, &dstStat) {
-			return fmt.Errorf("clone source and destination overlap")
-		}
+		ancestorStats = append(ancestorStats, st)
 	}
-	return cloneDirectory(ctx, src, dst, options)
+	return cloneDirectory(ctx, src, dst, options, ancestorStats...)
 }
 
 func openCloneDir(parent int, name string, create bool) (*os.File, error) {
@@ -196,7 +190,7 @@ func sameCloneDirectory(a, b *unix.Stat_t) bool {
 	return a.Dev == b.Dev && a.Ino == b.Ino
 }
 
-func cloneDirectory(ctx context.Context, src, dst *os.File, options cloneOptions) error {
+func cloneDirectory(ctx context.Context, src, dst *os.File, options cloneOptions, sourceAncestors ...unix.Stat_t) error {
 	var dstRoot unix.Stat_t
 	if err := unix.Fstat(int(dst.Fd()), &dstRoot); err != nil {
 		return err
@@ -208,21 +202,29 @@ func cloneDirectory(ctx context.Context, src, dst *os.File, options cloneOptions
 	if sameCloneDirectory(&srcRoot, &dstRoot) {
 		return fmt.Errorf("clone source and destination overlap")
 	}
+	for _, ancestor := range sourceAncestors {
+		if sameCloneDirectory(&ancestor, &dstRoot) {
+			return fmt.Errorf("clone source and destination overlap")
+		}
+	}
 	// Restrict existing roots too, before publishing any entries. chmod masks
 	// named ACL entries as well. On failure, keep the root private; the final
 	// owner, ACL and mode are applied only after every entry has succeeded.
 	if err := unix.Fchmod(int(dst.Fd()), 0700); err != nil {
 		return err
 	}
-	return cloneDirectoryAvoiding(ctx, src, dst, options, &dstRoot)
+	return cloneDirectoryAvoiding(ctx, src, dst, options, &dstRoot, sourceAncestors)
 }
 
 // Keep the original destination identity throughout recursion. The destination
 // walk may start below the source (e.g. a bind mount of a source descendant),
 // so it cannot always see the source root. Never traverse the destination as
 // source, even when reached under a different name or mount path. Its root fd
-// remains open for the entire copy, keeping this identity pinned.
-func cloneDirectoryAvoiding(ctx context.Context, src, dst *os.File, options cloneOptions, dstRoot *unix.Stat_t) error {
+// remains open for the entire copy, keeping this identity pinned. Also retain
+// the source ancestor chain (including the export walk) and reject destination
+// directories aliasing it before copying or applying metadata. Each recursive
+// caller keeps its source fd open until its descendants have finished.
+func cloneDirectoryAvoiding(ctx context.Context, src, dst *os.File, options cloneOptions, dstRoot *unix.Stat_t, sourceAncestors []unix.Stat_t) error {
 	var st unix.Stat_t
 	if err := unix.Fstat(int(src.Fd()), &st); err != nil {
 		return err
@@ -234,6 +236,12 @@ func cloneDirectoryAvoiding(ctx context.Context, src, dst *os.File, options clon
 	if sameCloneDirectory(&st, &dstStat) || sameCloneDirectory(&st, dstRoot) {
 		return fmt.Errorf("clone source and destination overlap")
 	}
+	for _, ancestor := range sourceAncestors {
+		if sameCloneDirectory(&ancestor, &dstStat) {
+			return fmt.Errorf("clone source and destination overlap")
+		}
+	}
+	sourceAncestors = append(sourceAncestors, st)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -243,7 +251,7 @@ func cloneDirectoryAvoiding(ctx context.Context, src, dst *os.File, options clon
 			return err
 		}
 		for _, name := range names {
-			if err := cloneEntry(ctx, src, dst, name, dstRoot); err != nil {
+			if err := cloneEntry(ctx, src, dst, name, dstRoot, sourceAncestors); err != nil {
 				return fmt.Errorf("clone entry %q: %w", name, err)
 			}
 		}
@@ -266,7 +274,7 @@ func cloneDirectoryAvoiding(ctx context.Context, src, dst *os.File, options clon
 	return cloneMetadataFrom(src, dst, &st)
 }
 
-func cloneEntry(ctx context.Context, srcDir, dstDir *os.File, name string, dstRoot *unix.Stat_t) error {
+func cloneEntry(ctx context.Context, srcDir, dstDir *os.File, name string, dstRoot *unix.Stat_t, sourceAncestors []unix.Stat_t) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -297,7 +305,7 @@ func cloneEntry(ctx context.Context, srcDir, dstDir *os.File, name string, dstRo
 			return err
 		}
 		defer dst.Close()
-		return cloneDirectoryAvoiding(ctx, src, dst, cloneOptions{uid: unsetOwner, gid: unsetOwner}, dstRoot)
+		return cloneDirectoryAvoiding(ctx, src, dst, cloneOptions{uid: unsetOwner, gid: unsetOwner}, dstRoot, sourceAncestors)
 	case unix.S_IFREG:
 		// A concurrent replacement must still be a regular file and the same
 		// inode we inspected. NONBLOCK makes a substituted FIFO harmless.
