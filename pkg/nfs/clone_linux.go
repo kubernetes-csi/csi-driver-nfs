@@ -42,12 +42,22 @@ import (
 // by truncating an existing inode (which could have hardlinks elsewhere).
 // POSIX access/default ACLs are preserved; other xattrs and hardlink identity
 // are not. Symlink timestamps are omitted on kernels lacking AT_EMPTY_PATH
-// timestamp support. Reading regular files requires /proc/self/fd on procfs.
+// timestamp support. Every clone requires /proc/self/fd on procfs, verified before destination
+// creation or permission changes and retained for regular-file reopening.
 // Special files are rejected. No old destination data is cleaned up.
 func cloneVolume(ctx context.Context, srcMount, srcSubdir, dstMount, dstSubdir string, options cloneOptions) error {
+	return cloneVolumeFromProc(ctx, srcMount, srcSubdir, dstMount, dstSubdir, options, "/proc/self/fd")
+}
+
+func cloneVolumeFromProc(ctx context.Context, srcMount, srcSubdir, dstMount, dstSubdir string, options cloneOptions, procPath string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	proc, err := openCloneProc(procPath)
+	if err != nil {
+		return fmt.Errorf("preflight clone procfs: %w", err)
+	}
+	defer unix.Close(proc)
 	var sourceAncestors []*os.File
 	defer func() {
 		for _, ancestor := range sourceAncestors {
@@ -79,7 +89,7 @@ func cloneVolume(ctx context.Context, srcMount, srcSubdir, dstMount, dstSubdir s
 		}
 		ancestorStats = append(ancestorStats, st)
 	}
-	return cloneDirectory(ctx, src, dst, options, ancestorStats...)
+	return cloneDirectoryFromProc(ctx, src, dst, options, proc, ancestorStats...)
 }
 
 func openCloneDir(parent int, name string, create bool) (*os.File, error) {
@@ -191,6 +201,15 @@ func sameCloneDirectory(a, b *unix.Stat_t) bool {
 }
 
 func cloneDirectory(ctx context.Context, src, dst *os.File, options cloneOptions, sourceAncestors ...unix.Stat_t) error {
+	proc, err := openCloneProc("/proc/self/fd")
+	if err != nil {
+		return err
+	}
+	defer unix.Close(proc)
+	return cloneDirectoryFromProc(ctx, src, dst, options, proc, sourceAncestors...)
+}
+
+func cloneDirectoryFromProc(ctx context.Context, src, dst *os.File, options cloneOptions, proc int, sourceAncestors ...unix.Stat_t) error {
 	var dstRoot unix.Stat_t
 	if err := unix.Fstat(int(dst.Fd()), &dstRoot); err != nil {
 		return err
@@ -213,7 +232,7 @@ func cloneDirectory(ctx context.Context, src, dst *os.File, options cloneOptions
 	if err := unix.Fchmod(int(dst.Fd()), 0700); err != nil {
 		return err
 	}
-	return cloneDirectoryAvoiding(ctx, src, dst, options, &dstRoot, sourceAncestors)
+	return cloneDirectoryAvoiding(ctx, src, dst, options, proc, &dstRoot, sourceAncestors)
 }
 
 // Keep the original destination identity throughout recursion. The destination
@@ -224,7 +243,7 @@ func cloneDirectory(ctx context.Context, src, dst *os.File, options cloneOptions
 // the source ancestor chain (including the export walk) and reject destination
 // directories aliasing it before copying or applying metadata. Each recursive
 // caller keeps its source fd open until its descendants have finished.
-func cloneDirectoryAvoiding(ctx context.Context, src, dst *os.File, options cloneOptions, dstRoot *unix.Stat_t, sourceAncestors []unix.Stat_t) error {
+func cloneDirectoryAvoiding(ctx context.Context, src, dst *os.File, options cloneOptions, proc int, dstRoot *unix.Stat_t, sourceAncestors []unix.Stat_t) error {
 	var st unix.Stat_t
 	if err := unix.Fstat(int(src.Fd()), &st); err != nil {
 		return err
@@ -251,7 +270,7 @@ func cloneDirectoryAvoiding(ctx context.Context, src, dst *os.File, options clon
 			return err
 		}
 		for _, name := range names {
-			if err := cloneEntry(ctx, src, dst, name, dstRoot, sourceAncestors); err != nil {
+			if err := cloneEntry(ctx, src, dst, name, proc, dstRoot, sourceAncestors); err != nil {
 				return fmt.Errorf("clone entry %q: %w", name, err)
 			}
 		}
@@ -274,7 +293,7 @@ func cloneDirectoryAvoiding(ctx context.Context, src, dst *os.File, options clon
 	return cloneMetadataFrom(src, dst, &st)
 }
 
-func cloneEntry(ctx context.Context, srcDir, dstDir *os.File, name string, dstRoot *unix.Stat_t, sourceAncestors []unix.Stat_t) error {
+func cloneEntry(ctx context.Context, srcDir, dstDir *os.File, name string, proc int, dstRoot *unix.Stat_t, sourceAncestors []unix.Stat_t) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -305,11 +324,11 @@ func cloneEntry(ctx context.Context, srcDir, dstDir *os.File, name string, dstRo
 			return err
 		}
 		defer dst.Close()
-		return cloneDirectoryAvoiding(ctx, src, dst, cloneOptions{uid: unsetOwner, gid: unsetOwner}, dstRoot, sourceAncestors)
+		return cloneDirectoryAvoiding(ctx, src, dst, cloneOptions{uid: unsetOwner, gid: unsetOwner}, proc, dstRoot, sourceAncestors)
 	case unix.S_IFREG:
 		// Reopen the pinned inode, never the replaceable directory entry:
 		// even a nonblocking open of a substituted device can have side effects.
-		src, opened, err := openCloneRegular(fd, &st)
+		src, opened, err := openCloneRegularAt(fd, &st, proc)
 		if err != nil {
 			return err
 		}
@@ -330,25 +349,76 @@ func openCloneRegular(pinned int, expected *unix.Stat_t) (*os.File, *unix.Stat_t
 	return openCloneRegularFromProc(pinned, expected, "/proc/self/fd")
 }
 
-func openCloneRegularFromProc(pinned int, expected *unix.Stat_t, procPath string) (*os.File, *unix.Stat_t, error) {
+// openCloneProc pins and verifies procfs before any destination changes. Keep
+// this descriptor until the clone finishes rather than resolving procPath for
+// each regular file. There is deliberately no source-path fallback.
+func openCloneProc(procPath string) (int, error) {
+	proc, err := unix.Open(procPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(proc, &fs); err != nil {
+		unix.Close(proc)
+		return -1, err
+	}
+	if fs.Type != unix.PROC_SUPER_MAGIC {
+		unix.Close(proc)
+		return -1, fmt.Errorf("clones require procfs")
+	}
+	// Other procfs directories (for example attr and fdinfo) have the same
+	// filesystem type but cannot reopen descriptors. Probe our own live fd:
+	// a real fd directory must reopen this exact directory, not a proc entry
+	// with a coincidentally matching numeric name.
+	probe, err := unix.Openat(proc, strconv.Itoa(proc), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		unix.Close(proc)
+		return -1, fmt.Errorf("procfs descriptor lookup unavailable: %w", err)
+	}
+	defer unix.Close(probe)
+	var expected, reopened unix.Stat_t
+	if err := unix.Fstat(proc, &expected); err != nil {
+		unix.Close(proc)
+		return -1, err
+	}
+	if err := unix.Fstat(probe, &reopened); err != nil {
+		unix.Close(proc)
+		return -1, err
+	}
+	if !sameCloneDirectory(&expected, &reopened) {
+		unix.Close(proc)
+		return -1, fmt.Errorf("procfs descriptor lookup returned a different directory")
+	}
+	return proc, nil
+}
+
+func checkCloneRegular(pinned int, expected *unix.Stat_t) error {
 	var current unix.Stat_t
 	if err := unix.Fstat(pinned, &current); err != nil {
-		return nil, nil, err
+		return err
 	}
 	if current.Mode&unix.S_IFMT != unix.S_IFREG || expected.Dev != current.Dev || expected.Ino != current.Ino {
-		return nil, nil, fmt.Errorf("source changed before opening regular file")
+		return fmt.Errorf("source changed before opening regular file")
 	}
-	proc, err := unix.Open(procPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	return nil
+}
+
+func openCloneRegularFromProc(pinned int, expected *unix.Stat_t, procPath string) (*os.File, *unix.Stat_t, error) {
+	// Reject nonregular objects before even accessing the supplied proc path.
+	if err := checkCloneRegular(pinned, expected); err != nil {
+		return nil, nil, err
+	}
+	proc, err := openCloneProc(procPath)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer unix.Close(proc)
-	var fs unix.Statfs_t
-	if err := unix.Fstatfs(proc, &fs); err != nil {
+	return openCloneRegularAt(pinned, expected, proc)
+}
+
+func openCloneRegularAt(pinned int, expected *unix.Stat_t, proc int) (*os.File, *unix.Stat_t, error) {
+	if err := checkCloneRegular(pinned, expected); err != nil {
 		return nil, nil, err
-	}
-	if fs.Type != unix.PROC_SUPER_MAGIC {
-		return nil, nil, fmt.Errorf("clone regular files require procfs")
 	}
 	// Follow only the kernel-generated magic link for our still-open fd.
 	// The pinned descriptor cannot be substituted by a source rename/unlink.
