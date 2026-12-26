@@ -221,7 +221,7 @@ entries:
     appVersion: latest
     created: "2026-10-24T02:12:57.031655057Z"
     description: CSI NFS Driver for Kubernetes
-    digest: 962364a3e6baff07a234b40c5538edf2d22f7cb40379a9bf0656e6fce71885c0
+    digest: 663f2f010fbfa0ee69a4bd5e638732e9d3e57425588f6f0d74e6ecf22fa27240
     name: csi-driver-nfs
     urls:
     - https://raw.githubusercontent.com/kubernetes-csi/csi-driver-nfs/master/charts/latest/csi-driver-nfs-v0.0.0.tgz
