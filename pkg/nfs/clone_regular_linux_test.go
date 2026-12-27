@@ -204,7 +204,9 @@ func TestCloneRegularProcErrors(t *testing.T) {
 				want = unix.ENOENT
 			case "wrong-inode":
 				procPath = "/proc/self/fdinfo"
-				// fdinfo contains regular files, but not the pinned source.
+				// fdinfo is procfs, but preflight must reject it before
+				// trying to reopen the pinned regular source.
+				want = unix.ENOTDIR
 			}
 			f, _, err := openCloneRegularFromProc(pinned, expected, procPath)
 			if f != nil {
@@ -217,10 +219,31 @@ func TestCloneRegularProcErrors(t *testing.T) {
 			if kind == "not-procfs" && !strings.Contains(err.Error(), "require procfs") {
 				t.Fatalf("missing filesystem validation: %v", err)
 			}
-			if kind == "wrong-inode" && !strings.Contains(err.Error(), "source changed while opening") {
-				t.Fatalf("missing post-open identity validation: %v", err)
+			if (kind == "missing-fd" || kind == "wrong-inode") && !strings.Contains(err.Error(), "procfs descriptor lookup unavailable") {
+				t.Fatalf("unsuitable procfs directory was not rejected during preflight: %v", err)
 			}
 		})
+	}
+}
+
+// Keep post-open identity checks as defense in depth even though preflight now
+// rejects fdinfo. Bypass preflight only in this test to exercise that check.
+func TestCloneRegularRejectsReopenedIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "source")
+	cloneTestWrite(t, path, "original")
+	pinned, expected := cloneTestPin(t, path)
+	proc, err := unix.Open("/proc/self/fdinfo", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(proc)
+	f, _, err := openCloneRegularAt(pinned, expected, proc)
+	if f != nil {
+		f.Close()
+		t.Fatal("mismatched identity returned a readable file")
+	}
+	if err == nil || !strings.Contains(err.Error(), "source changed while opening") {
+		t.Fatalf("missing post-open identity validation: %v", err)
 	}
 }
 
