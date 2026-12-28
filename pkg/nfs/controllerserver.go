@@ -459,7 +459,11 @@ func (cs *ControllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 		}
 		// Creation always uses the rooted Go packer. The external tar option is
 		// retained only for restore, whose behavior is unchanged here.
-		snapshotSize, err = packSnapshotContext(ctx, srcMount, srcVol.subDir, snapMount, snapVol.subDir,
+		srcSubDir := srcVol.subDir
+		if srcSubDir == "" {
+			srcSubDir = "."
+		}
+		snapshotSize, err = packSnapshotContext(ctx, srcMount, srcSubDir, snapMount, snapVol.subDir,
 			snapshot, req.GetSourceVolumeId(), cs.Driver.enableSnapshotCompression, cs.Driver.snapshotTarLimits())
 	}
 	if err != nil {

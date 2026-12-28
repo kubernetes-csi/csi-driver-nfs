@@ -1127,3 +1127,28 @@ func TestSnapshotCompletionReadLimit(t *testing.T) {
 	}
 }
 
+
+func TestSnapshotStaticExportRoot(t *testing.T) {
+	cs := initTestController(t)
+	cs.Driver.workingMountDir = t.TempDir()
+	source := filepath.Join(cs.Driver.workingMountDir, "source-uuid")
+	if err := os.MkdirAll(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	snapshotWrite(t, filepath.Join(source, "file"), "export root contents")
+	req := &csi.CreateSnapshotRequest{Name: "snapshot", SourceVolumeId: "server#share##source-uuid", Parameters: map[string]string{"share": "other-share"}}
+	response, err := cs.CreateSnapshot(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !response.Snapshot.ReadyToUse || response.Snapshot.SizeBytes <= 0 {
+		t.Fatalf("response: %+v", response)
+	}
+	archive := filepath.Join(cs.Driver.workingMountDir, "snapshot", "snapshot", "source-uuid.tar.gz")
+	restored := t.TempDir()
+	if err := TarUnpack(archive, restored, true, TarLimits{}); err != nil {
+		t.Fatal(err)
+	}
+	cloneTestRead(t, filepath.Join(restored, "file"), "export root contents")
+}
+
