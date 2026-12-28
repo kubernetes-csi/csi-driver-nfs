@@ -338,7 +338,7 @@ func openPackRoots(srcMount, srcSubdir, dstMount, dstSubdir string, limits TarLi
 	if err = unix.Fstat(int(src.Fd()), &source); err != nil {
 		return
 	}
-	dst, err = openCloneRootAvoiding(dstMount, dstSubdir, true, &source)
+	dst, err = openCloneRootWalkFlags(dstMount, dstSubdir, true, &source, nil, unix.O_PATH)
 	if err != nil {
 		return
 	}
