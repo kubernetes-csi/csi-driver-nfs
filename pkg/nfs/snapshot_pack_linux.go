@@ -577,7 +577,7 @@ func validateCompletedArchive(ctx context.Context, file io.Reader, snapshotID, s
 			return false, err
 		}
 	}
-	// Draining also verifies gzip's footer, which tar.Reader may not consume.
+	// Probe for EOF to verify gzip's footer without accepting extra tar padding.
 	tail.trailing = true
 	if _, err := io.Copy(io.Discard, tail); err != nil {
 		return false, err
@@ -596,13 +596,16 @@ type archiveTailReader struct {
 }
 
 func (r *archiveTailReader) Read(p []byte) (int, error) {
+	if r.trailing && len(p) > 1 {
+		p = p[:1]
+	}
 	n, err := r.reader.Read(p)
 	r.bytes += int64(n)
+	if r.trailing && n > 0 {
+		return n, fmt.Errorf("unexpected data after tar end blocks")
+	}
 	for _, b := range p[:n] {
 		if b != 0 {
-			if r.trailing {
-				return n, fmt.Errorf("unexpected data after tar end blocks")
-			}
 			r.zeros = 0
 		} else if r.zeros < 1024 {
 			r.zeros++

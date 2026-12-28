@@ -21,6 +21,7 @@ package nfs
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -1214,5 +1215,89 @@ func TestSnapshotLookupPreservesErrors(t *testing.T) {
 	_, err = existingSnapshot(ctx, mount, "missing", snap, "source", TarLimits{})
 	if !errors.Is(err, context.Canceled) || errors.Is(err, errSnapshotConflict) {
 		t.Fatalf("cancellation: %v", err)
+	}
+}
+
+// Retry validation accepts exactly the tar end blocks, not additional padding.
+func TestSnapshotCompletionTrailingPadding(t *testing.T) {
+	var archive bytes.Buffer
+	if err := writeTarArchive(&archive, false, TarLimits{}, func(tw *tar.Writer) error {
+		return tw.WriteHeader(&tar.Header{Name: ".", Typeflag: tar.TypeDir, Mode: 0700, Format: tar.FormatPAX, PAXRecords: map[string]string{snapshotIDKey: "id", snapshotSourceKey: "source"}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, compression := range []bool{false, true} {
+		for _, padding := range []int{0, 1, 16 << 20} {
+			t.Run(fmt.Sprintf("gzip=%v/padding=%d", compression, padding), func(t *testing.T) {
+				data := append(append([]byte(nil), archive.Bytes()...), make([]byte, padding)...)
+				if compression {
+					var out bytes.Buffer
+					gz := gzip.NewWriter(&out)
+					if _, err := gz.Write(data); err != nil {
+						t.Fatal(err)
+					}
+					if err := gz.Close(); err != nil {
+						t.Fatal(err)
+					}
+					data = out.Bytes()
+				}
+				reader := bytes.NewReader(data)
+				got, err := validateCompletedArchive(context.Background(), reader, "id", "source", TarLimits{MaxFiles: 1, MaxFileSize: 1, MaxArchiveSize: int64(len(data))})
+				if padding == 0 {
+					if err != nil || got != compression {
+						t.Fatalf("valid archive: compression=%v err=%v", got, err)
+					}
+				} else {
+					if err == nil {
+						t.Error("accepted trailing zero padding")
+					}
+					if padding > 1 && reader.Len() == 0 {
+						t.Error("drained entire padded archive")
+					}
+				}
+			})
+		}
+	}
+	// Check the gzip footer even when tar has already found its end blocks.
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	if _, err := gz.Write(archive.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	original := compressed.Bytes()
+	for _, kind := range []string{"checksum", "size", "truncated"} {
+		t.Run(kind, func(t *testing.T) {
+			data := append([]byte(nil), original...)
+			switch kind {
+			case "checksum":
+				data[len(data)-8] ^= 1
+			case "size":
+				data[len(data)-4] ^= 1
+			case "truncated":
+				data = data[:len(data)-1]
+			}
+			_, err := validateCompletedArchive(context.Background(), bytes.NewReader(data), "id", "source", TarLimits{})
+			want := error(gzip.ErrChecksum)
+			if kind == "truncated" {
+				want = io.ErrUnexpectedEOF
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("footer error: %v, want %v", err, want)
+			}
+		})
+	}
+}
+
+func TestArchiveTailReadBound(t *testing.T) {
+	reader := bytes.NewReader(make([]byte, 65536))
+	tail := &archiveTailReader{reader: reader, trailing: true}
+	if _, err := io.Copy(io.Discard, tail); err == nil {
+		t.Error("accepted trailing zeros")
+	}
+	if got := 65536 - reader.Len(); got != 1 {
+		t.Fatalf("read %d trailing bytes, want 1", got)
 	}
 }
