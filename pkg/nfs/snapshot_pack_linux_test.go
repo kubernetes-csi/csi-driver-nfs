@@ -1101,3 +1101,29 @@ func TestSnapshotLosingCandidateReclamation(t *testing.T) {
 		})
 	}
 }
+
+func TestSnapshotCompletionReadLimit(t *testing.T) {
+	for _, compression := range []bool{false, true} {
+		t.Run(fmt.Sprint(compression), func(t *testing.T) {
+			var out bytes.Buffer
+			if err := writeTarArchive(&out, compression, TarLimits{}, func(tw *tar.Writer) error {
+				return tw.WriteHeader(&tar.Header{Name: ".", Typeflag: tar.TypeDir, Mode: 0700, Format: tar.FormatPAX, PAXRecords: map[string]string{snapshotIDKey: "id", snapshotSourceKey: "source"}})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			original := append([]byte(nil), out.Bytes()...)
+			for _, limit := range []int64{int64(len(original) / 2), int64(len(original))} {
+				data := append(append([]byte(nil), original...), make([]byte, 65536)...)
+				reader := bytes.NewReader(data)
+				_, err := validateCompletedArchive(context.Background(), reader, "id", "source", TarLimits{MaxArchiveSize: limit})
+				if consumed := int64(len(data) - reader.Len()); consumed > limit {
+					t.Fatalf("read %d bytes beyond configured cap %d", consumed, limit)
+				}
+				if limit < int64(len(original)) && err == nil {
+					t.Fatal("accepted truncated archive")
+				}
+			}
+		})
+	}
+}
+

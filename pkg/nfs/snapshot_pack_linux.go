@@ -533,7 +533,7 @@ func validateCompletedArchive(ctx context.Context, file io.Reader, snapshotID, s
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	br := bufio.NewReader(&snapshotContextReader{ctx: ctx, reader: file})
+	br := bufio.NewReader(&snapshotContextReader{ctx: ctx, reader: boundedArchiveReader(file, limits.MaxArchiveSize)})
 	magic, err := br.Peek(2)
 	if err != nil {
 		return false, err
