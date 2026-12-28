@@ -1301,3 +1301,173 @@ func TestArchiveTailReadBound(t *testing.T) {
 		t.Fatalf("read %d trailing bytes, want 1", got)
 	}
 }
+
+func TestSnapshotAtPreservesLookupErrors(t *testing.T) {
+	root := t.TempDir()
+	parent := snapshotRoot(t, root)
+	proc := snapshotProc(t)
+	snap := &nfsSnapshot{id: "id", src: "source"}
+	for _, tc := range []struct {
+		name, leaf string
+		want       error
+		conflict   bool
+	}{
+		{"missing", "missing", unix.ENOENT, false},
+		{"long-name", strings.Repeat("x", 256), unix.ENAMETOOLONG, false},
+		{"file", "file", unix.ENOTDIR, true},
+		{"symlink", "symlink", unix.ENOTDIR, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "file" {
+				snapshotWrite(t, filepath.Join(root, tc.leaf), "untouched")
+			}
+			if tc.name == "symlink" {
+				if err := os.Symlink("missing", filepath.Join(root, tc.leaf)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := snapshotAt(context.Background(), proc, parent, tc.leaf, snap, "source", TarLimits{})
+			if !errors.Is(err, tc.want) || errors.Is(err, errSnapshotConflict) != tc.conflict {
+				t.Fatalf("lookup: %v, want %v conflict=%v", err, tc.want, tc.conflict)
+			}
+		})
+	}
+	if os.Geteuid() != 0 {
+		if err := os.Mkdir(filepath.Join(root, "denied"), 0000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(filepath.Join(root, "denied"), 0700); err != nil {
+				t.Error(err)
+			}
+		})
+		_, err := snapshotAt(context.Background(), proc, parent, "denied", snap, "source", TarLimits{})
+		if err != unix.EACCES {
+			t.Fatalf("permission lookup: %v, want unchanged EACCES", err)
+		}
+	}
+	closed, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = snapshotAt(context.Background(), proc, closed, "missing", snap, "source", TarLimits{})
+	if err != unix.EBADF {
+		t.Fatalf("closed parent: %v, want unchanged EBADF", err)
+	}
+}
+
+type snapshotReadFailure struct{ err error }
+
+func (r snapshotReadFailure) Read([]byte) (int, error) { return 0, r.err }
+
+func TestSnapshotValidationPreservesReadErrors(t *testing.T) {
+	for _, compression := range []bool{false, true} {
+		var archive bytes.Buffer
+		if err := writeTarArchive(&archive, compression, TarLimits{}, func(tw *tar.Writer) error {
+			if err := tw.WriteHeader(&tar.Header{Name: ".", Typeflag: tar.TypeDir, Mode: 0700, Format: tar.FormatPAX, PAXRecords: map[string]string{snapshotIDKey: "id", snapshotSourceKey: "source"}}); err != nil {
+				return err
+			}
+			data := make([]byte, 65536)
+			for i := range data {
+				data[i] = byte(i*17 + i/251)
+			}
+			if err := tw.WriteHeader(&tar.Header{Name: "data", Typeflag: tar.TypeReg, Size: int64(len(data)), Mode: 0600}); err != nil {
+				return err
+			}
+			_, err := tw.Write(data)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, cause := range []error{unix.EIO, unix.ESTALE, unix.EACCES} {
+			for _, offset := range []int{0, 2, archive.Len() / 2, archive.Len() - 1, archive.Len()} {
+				t.Run(fmt.Sprintf("gzip=%v/%v/offset=%d", compression, cause, offset), func(t *testing.T) {
+					want := &os.PathError{Op: "read", Path: "snapshot/archive", Err: cause}
+					reader := io.MultiReader(bytes.NewReader(archive.Bytes()[:offset]), snapshotReadFailure{want})
+					_, err := validateSnapshotArchive(context.Background(), reader, "id", "source", TarLimits{})
+					if err != want {
+						t.Fatalf("read error = %v, want identical PathError %v", err, want)
+					}
+					if errors.Is(err, errSnapshotConflict) {
+						t.Fatalf("read failure classified as conflict: %v", err)
+					}
+				})
+			}
+		}
+		for _, source := range []string{"source", "other"} {
+			data := archive.Bytes()
+			if source == "source" {
+				data = data[:len(data)-1]
+			}
+			_, err := validateSnapshotArchive(context.Background(), bytes.NewReader(data), "id", source, TarLimits{})
+			if !errors.Is(err, errSnapshotConflict) {
+				t.Fatalf("invalid contents/identity: %v", err)
+			}
+		}
+	}
+}
+
+func TestSnapshotPublicationLookupPermission(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires unprivileged permissions")
+	}
+	root := t.TempDir()
+	parent := snapshotRoot(t, root)
+	proc := snapshotProc(t)
+	snap := &nfsSnapshot{id: "id", src: "source"}
+	stage, err := newArchiveStage(parent, snap.archiveName(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.cleanup()
+	if err := stage.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stage.file = nil
+	_, err = stage.publish(context.Background(), proc, parent, "snapshot", snap, "source", TarLimits{}, func(a int, b string, c int, d string) error {
+		if err := unix.Renameat(a, b, c, d); err != nil {
+			return err
+		}
+		return os.Chmod(filepath.Join(root, "snapshot"), 0000)
+	})
+	if chmodErr := os.Chmod(filepath.Join(root, "snapshot"), 0700); chmodErr != nil {
+		t.Fatal(chmodErr)
+	}
+	if err != unix.EACCES {
+		t.Fatalf("post-publication lookup: %v, want unchanged EACCES", err)
+	}
+}
+
+func TestSnapshotFilesystemFailureStatus(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires unprivileged permissions")
+	}
+	cs := initTestController(t)
+	cs.Driver.workingMountDir = t.TempDir()
+	dir := filepath.Join(cs.Driver.workingMountDir, "snapshot", "snapshot")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(dir, "source-volume.tar.gz")
+	snapshotWrite(t, archive, "not an archive")
+	req := &csi.CreateSnapshotRequest{Name: "snapshot", SourceVolumeId: "server#share#data#source-volume"}
+	for _, path := range []string{dir, archive} {
+		if err := os.Chmod(path, 0000); err != nil {
+			t.Fatal(err)
+		}
+		_, err := cs.CreateSnapshot(context.Background(), req)
+		if chmodErr := os.Chmod(path, 0700); chmodErr != nil {
+			t.Fatal(chmodErr)
+		}
+		if status.Code(err) != codes.Internal {
+			t.Fatalf("filesystem failure: %v, want Internal", err)
+		}
+	}
+	_, err := cs.CreateSnapshot(context.Background(), req)
+	if status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("invalid contents: %v, want AlreadyExists", err)
+	}
+}

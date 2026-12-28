@@ -461,7 +461,10 @@ func snapshotAt(ctx context.Context, proc int, parent *os.File, leaf string, sna
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, err
 		}
-		return 0, fmt.Errorf("%w: snapshot directory: %v", errSnapshotConflict, err)
+		if errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
+			return 0, fmt.Errorf("%w: snapshot directory: %w", errSnapshotConflict, err)
+		}
+		return 0, err
 	}
 	defer dir.Close()
 	return completedSnapshot(ctx, proc, dir, snap, sourceID, limits)
@@ -503,12 +506,9 @@ func completedSnapshot(ctx context.Context, proc int, dst *os.File, snap *nfsSna
 		return 0, err
 	}
 	defer file.Close()
-	compression, err := validateCompletedArchive(ctx, file, snap.id, sourceID, limits)
+	compression, err := validateSnapshotArchive(ctx, file, snap.id, sourceID, limits)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return 0, err
-		}
-		return 0, fmt.Errorf("%w: %w", errSnapshotConflict, err)
+		return 0, err
 	}
 	var after, visible unix.Stat_t
 	if err := unix.Fstat(int(file.Fd()), &after); err != nil {
@@ -527,6 +527,22 @@ func completedSnapshot(ctx context.Context, proc int, dst *os.File, snap *nfsSna
 		return 0, fmt.Errorf("%w: archive format differs from name", errSnapshotConflict)
 	}
 	return st.Size, nil
+}
+
+// validateSnapshotArchive distinguishes invalid contents from unavailable storage.
+func validateSnapshotArchive(ctx context.Context, file io.Reader, snapshotID, sourceID string, limits TarLimits) (bool, error) {
+	compression, err := validateCompletedArchive(ctx, file, snapshotID, sourceID, limits)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return false, err
+		}
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			return false, pathErr
+		}
+		return false, fmt.Errorf("%w: %w", errSnapshotConflict, err)
+	}
+	return compression, nil
 }
 
 func validateCompletedArchive(ctx context.Context, file io.Reader, snapshotID, sourceID string, limits TarLimits) (bool, error) {
