@@ -305,6 +305,16 @@ func (cs *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVol
 		}
 
 		if strings.EqualFold(nfsVol.onDelete, archive) {
+			// A retry can outlive the deletion cache. Check the source before
+			// removing what may be the only remaining copy of the volume.
+			if _, err := os.Lstat(internalVolumePath); err != nil {
+				if os.IsNotExist(err) {
+					cs.Driver.volDeletionCache.Set(volumeID, "")
+					return &csi.DeleteVolumeResponse{}, nil
+				}
+				return nil, status.Errorf(codes.Internal, "failed to check subdirectory %s before archiving: %v", internalVolumePath, err)
+			}
+
 			archivedInternalVolumePath := filepath.Join(internalMountPath, "archived-"+nfsVol.subDir)
 			if strings.Contains(nfsVol.subDir, "/") {
 				parentDir := filepath.Dir(archivedInternalVolumePath)
