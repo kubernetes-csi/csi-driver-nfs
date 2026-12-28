@@ -623,6 +623,15 @@ func existingSnapshot(ctx context.Context, dstMount, dstSubdir string, snap *nfs
 	defer unix.Close(proc)
 	dst, err := openCloneRoot(dstMount, dstSubdir, false)
 	if err != nil {
+		// A non-directory component inside the snapshot path is a collision,
+		// not a missing snapshot. Do not classify a broken mount as a conflict.
+		if errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
+			mount, mountErr := openCloneDirFlags(unix.AT_FDCWD, dstMount, false, 0, unix.O_PATH)
+			if mountErr == nil {
+				mount.Close()
+				return 0, fmt.Errorf("%w: snapshot path is not a directory: %w", errSnapshotConflict, err)
+			}
+		}
 		return 0, err
 	}
 	defer dst.Close()

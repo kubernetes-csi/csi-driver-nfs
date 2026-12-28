@@ -35,6 +35,8 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func snapshotWrite(t *testing.T, name, data string) {
@@ -1127,7 +1129,6 @@ func TestSnapshotCompletionReadLimit(t *testing.T) {
 	}
 }
 
-
 func TestSnapshotStaticExportRoot(t *testing.T) {
 	cs := initTestController(t)
 	cs.Driver.workingMountDir = t.TempDir()
@@ -1152,3 +1153,66 @@ func TestSnapshotStaticExportRoot(t *testing.T) {
 	cloneTestRead(t, filepath.Join(restored, "file"), "export root contents")
 }
 
+func TestSnapshotDestinationCollisionStatus(t *testing.T) {
+	for _, kind := range []string{"file", "symlink", "dangling-symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			cs := initTestController(t)
+			cs.Driver.workingMountDir = t.TempDir()
+			mount := filepath.Join(cs.Driver.workingMountDir, "snapshot")
+			if err := os.MkdirAll(mount, 0700); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(mount, "snapshot")
+			switch kind {
+			case "file":
+				snapshotWrite(t, target, "do not replace")
+			case "symlink":
+				if err := os.Symlink(t.TempDir(), target); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := os.Symlink(filepath.Join(mount, "missing"), target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			req := &csi.CreateSnapshotRequest{Name: "snapshot", SourceVolumeId: "server#share#data#source-volume"}
+			_, err := cs.CreateSnapshot(context.Background(), req)
+			if status.Code(err) != codes.AlreadyExists {
+				t.Fatalf("got %v, want AlreadyExists", err)
+			}
+			if kind == "file" {
+				cloneTestRead(t, target, "do not replace")
+			} else if _, err := os.Readlink(target); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(cs.Driver.workingMountDir, "source-volume")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("conflict mounted source: %v", err)
+			}
+		})
+	}
+}
+
+func TestSnapshotLookupPreservesErrors(t *testing.T) {
+	mount := t.TempDir()
+	snap := &nfsSnapshot{id: "id", src: "source"}
+	_, err := existingSnapshot(context.Background(), mount, "missing", snap, "source", TarLimits{})
+	if !errors.Is(err, os.ErrNotExist) || errors.Is(err, errSnapshotConflict) {
+		t.Fatalf("missing path: %v", err)
+	}
+	file := filepath.Join(mount, "file")
+	snapshotWrite(t, file, "not a mount")
+	_, err = existingSnapshot(context.Background(), file, "snapshot", snap, "source", TarLimits{})
+	if !errors.Is(err, unix.ENOTDIR) || errors.Is(err, errSnapshotConflict) {
+		t.Fatalf("invalid mount: %v", err)
+	}
+	_, err = existingSnapshot(context.Background(), mount, strings.Repeat("x", 256), snap, "source", TarLimits{})
+	if !errors.Is(err, unix.ENAMETOOLONG) || errors.Is(err, errSnapshotConflict) {
+		t.Fatalf("invalid name: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = existingSnapshot(ctx, mount, "missing", snap, "source", TarLimits{})
+	if !errors.Is(err, context.Canceled) || errors.Is(err, errSnapshotConflict) {
+		t.Fatalf("cancellation: %v", err)
+	}
+}
