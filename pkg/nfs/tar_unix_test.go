@@ -100,6 +100,7 @@ func TestTarUnpackRejectsFIFOArchiveWithoutMaxArchiveSize(t *testing.T) {
 // snapshot that TarUnpack later refuses, and only surface the problem at
 // restore time.
 func TestTarPackRejectsFIFOSource(t *testing.T) {
+	requireSnapshotPacking(t)
 	src := t.TempDir()
 	if err := syscall.Mkfifo(filepath.Join(src, "weird"), 0o644); err != nil {
 		t.Skipf("cannot create FIFO in test tmpdir: %v", err)

@@ -1296,6 +1296,7 @@ func TestCopyVolume(t *testing.T) {
 }
 
 func TestCreateSnapshot(t *testing.T) {
+	requireSnapshotPacking(t)
 	cases := []struct {
 		desc      string
 		req       *csi.CreateSnapshotRequest
@@ -1327,7 +1328,7 @@ func TestCreateSnapshot(t *testing.T) {
 			desc: "create snapshot from nonexisting volume",
 			req: &csi.CreateSnapshotRequest{
 				SourceVolumeId: "nfs-server.default.svc.cluster.local#share#subdir#src-pv-name",
-				Name:           "snapshot-name",
+				Name:           "snapshot-nonexisting",
 			},
 			expectErr: true,
 		},
@@ -1552,6 +1553,7 @@ func initTestControllerWithOptions(opts *DriverOptions) *ControllerServer {
 }
 
 func TestCreateSnapshotWithoutCompression(t *testing.T) {
+	requireSnapshotPacking(t)
 	// Test creating a snapshot without compression
 	cs := initTestControllerWithOptions(&DriverOptions{
 		WorkingMountDir:           "/tmp",
@@ -1591,6 +1593,7 @@ func TestCreateSnapshotWithoutCompression(t *testing.T) {
 }
 
 func TestCreateSnapshotWithDifferentShareInSnapshotClass(t *testing.T) {
+	requireSnapshotPacking(t)
 	// Test that CreateSnapshot succeeds when VolumeSnapshotClass specifies
 	// a different server/share than the source volume. This verifies that
 	// the source volume mount uses server/share from the volumeHandle,

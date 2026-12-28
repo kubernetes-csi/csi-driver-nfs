@@ -85,11 +85,6 @@ var (
 	ErrTooManyFiles = errors.New("snapshot archive exceeds max file count")
 )
 
-type tarPackState struct {
-	limits    TarLimits
-	fileCount int64
-}
-
 // limitedWriter stops writes once limit bytes have been written to the
 // underlying archive file (the on-disk .tar / .tar.gz size).
 type limitedWriter struct {
@@ -136,149 +131,27 @@ func (s *tarSkippedOwners) add(err error) {
 	s.count++
 }
 
-func TarPack(srcDirPath string, dstPath string, enableCompression bool, limits TarLimits) (err error) {
-	// normalize all paths to be absolute and clean
-	dstPath, err = filepath.Abs(dstPath)
-	if err != nil {
-		return fmt.Errorf("normalizing destination path: %w", err)
-	}
-
-	srcDirPath, err = filepath.Abs(srcDirPath)
-	if err != nil {
-		return fmt.Errorf("normalizing source path: %w", err)
-	}
-
-	if strings.HasPrefix(filepath.Dir(dstPath), srcDirPath) {
-		return fmt.Errorf("destination file %s cannot be under source directory %s", dstPath, srcDirPath)
-	}
-
-	// Reject pre-existing symlinks at the destination path before creating
-	// the archive. Without this check os.Create follows the symlink and
-	// overwrites its target — an attacker who can write to the snapshot
-	// directory could pre-plant a symlink and redirect the archive write to
-	// an arbitrary path.
-	if fi, lErr := os.Lstat(dstPath); lErr == nil && fi.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("%w: destination %s is a symlink", ErrArchiveInvalidType, dstPath)
-	}
-
-	tarFile, err := os.Create(dstPath)
-	if err != nil {
-		return fmt.Errorf("creating destination file: %w", err)
-	}
-	// Run last so writers are closed before we inspect or remove the file.
-	defer func() {
-		if err != nil {
-			_ = os.Remove(dstPath)
-			return
-		}
-		if sizeErr := checkArchiveSize(dstPath, limits); sizeErr != nil {
-			_ = os.Remove(dstPath)
-			err = sizeErr
-		}
-	}()
-	defer func() {
-		err = errors.Join(err, closeAndWrapErr(tarFile, "closing destination file %s: %w", dstPath))
-	}()
-
-	var tarDst io.Writer = tarFile
-	if limits.MaxArchiveSize > 0 {
-		tarDst = &limitedWriter{w: tarFile, limit: limits.MaxArchiveSize}
-	}
-	if enableCompression {
-		gzipWriter := gzip.NewWriter(tarDst)
-		defer func() {
-			err = errors.Join(err, closeAndWrapErr(gzipWriter, "closing gzip writer"))
-		}()
-		tarDst = gzipWriter
-	}
-
-	tarWriter := tar.NewWriter(tarDst)
-	defer func() {
-		err = errors.Join(err, closeAndWrapErr(tarWriter, "closing tar writer"))
-	}()
-
-	state := &tarPackState{limits: limits}
-	// recursively visit every file and write it
-	if err = filepath.Walk(
-		srcDirPath,
-		func(srcSubPath string, fileInfo fs.FileInfo, walkErr error) error {
-			return tarVisitFileToPack(tarWriter, srcDirPath, srcSubPath, fileInfo, walkErr, state)
-		},
-	); err != nil {
-		return fmt.Errorf("walking source directory: %w", err)
-	}
-
-	return nil
+// TarPack requires trusted source and destination directory paths. Controller
+// callers use packSnapshot with separate mount roots and relative subdirectories.
+// The destination must not exist. A failed call may retain its partial output;
+// callers must not use it. Only CSI directory publication is atomically visible.
+func TarPack(srcDirPath, dstPath string, enableCompression bool, limits TarLimits) error {
+	return packArchive(srcDirPath, dstPath, enableCompression, limits)
 }
 
-func tarVisitFileToPack(
-	tarWriter *tar.Writer,
-	srcPath string,
-	srcSubPath string,
-	fileInfo os.FileInfo,
-	walkErr error,
-	state *tarPackState,
-) (err error) {
-	if walkErr != nil {
-		return walkErr
+// writeTarArchive closes both format writers before the caller publishes output.
+func writeTarArchive(dst io.Writer, compression bool, limits TarLimits, visit func(*tar.Writer) error) (err error) {
+	if limits.MaxArchiveSize > 0 {
+		dst = &limitedWriter{w: dst, limit: limits.MaxArchiveSize}
 	}
-
-	state.fileCount++
-	if state.limits.MaxFiles > 0 && state.fileCount > state.limits.MaxFiles {
-		return fmt.Errorf("%w: packed %d entries, max %d", ErrTooManyFiles, state.fileCount, state.limits.MaxFiles)
+	if compression {
+		gz := gzip.NewWriter(dst)
+		defer func() { err = errors.Join(err, gz.Close()) }()
+		dst = gz
 	}
-	// Reject source entry modes the extractor is not equipped to materialize,
-	// so CreateSnapshot fails loudly here instead of shipping a ready snapshot
-	// that TarUnpack later refuses. tar.FileInfoHeader is happy to serialize
-	// FIFOs / devices / sockets from the source volume, but the extractor
-	// only ever writes directories, symlinks, and regular files.
-	mode := fileInfo.Mode()
-	if !mode.IsDir() && mode&fs.ModeSymlink == 0 && !mode.IsRegular() {
-		return fmt.Errorf("unsupported source entry %s: mode %s", srcSubPath, mode)
-	}
-	if mode.IsRegular() && state.limits.MaxFileSize > 0 && fileInfo.Size() > state.limits.MaxFileSize {
-		return fmt.Errorf("%w: %s is %d bytes, max %d", ErrFileTooLarge, srcSubPath, fileInfo.Size(), state.limits.MaxFileSize)
-	}
-
-	linkTarget := ""
-	if fileInfo.Mode()&fs.ModeSymlink != 0 {
-		linkTarget, err = os.Readlink(srcSubPath)
-		if err != nil {
-			return fmt.Errorf("reading link %s: %w", srcSubPath, err)
-		}
-	}
-
-	tarHeader, err := tar.FileInfoHeader(fileInfo, linkTarget)
-	if err != nil {
-		return fmt.Errorf("creating tar header for %s: %w", srcSubPath, err)
-	}
-
-	// srcSubPath always starts with srcPath and both are absolute
-	tarHeader.Name, err = filepath.Rel(srcPath, srcSubPath)
-	if err != nil {
-		return fmt.Errorf("making tar header name for file %s: %w", srcSubPath, err)
-	}
-
-	if err = tarWriter.WriteHeader(tarHeader); err != nil {
-		return fmt.Errorf("writing tar header for file %s: %w", srcSubPath, err)
-	}
-
-	if !fileInfo.Mode().IsRegular() {
-		return nil
-	}
-
-	srcFile, err := os.Open(srcSubPath)
-	if err != nil {
-		return fmt.Errorf("opening file being packed %s: %w", srcSubPath, err)
-	}
-	defer func() {
-		err = errors.Join(err, closeAndWrapErr(srcFile, "closing file being packed %s: %w", srcSubPath))
-	}()
-	_, err = io.Copy(tarWriter, srcFile)
-	if err != nil {
-		return fmt.Errorf("packing file %s: %w", srcSubPath, err)
-	}
-	return nil
+	tw := tar.NewWriter(dst)
+	defer func() { err = errors.Join(err, tw.Close()) }()
+	return visit(tw)
 }
 
 func TarUnpack(srcPath, dstDirPath string, enableCompression bool, limits TarLimits) (err error) {
