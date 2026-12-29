@@ -442,6 +442,61 @@ func TestDeleteVolume(t *testing.T) {
 	}
 }
 
+func TestDeleteVolumeArchiveRetry(t *testing.T) {
+	for _, removeArchived := range []bool{false, true} {
+		t.Run(fmt.Sprintf("removeArchivedVolumePath=%t", removeArchived), func(t *testing.T) {
+			opts := DriverOptions{WorkingMountDir: t.TempDir(), RemoveArchivedVolumePath: removeArchived}
+			mountPath := filepath.Join(opts.WorkingMountDir, testCSIVolume)
+			source := filepath.Join(mountPath, testCSIVolume)
+			archived := filepath.Join(mountPath, "archived-"+testCSIVolume)
+			if err := os.MkdirAll(source, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(source, "data"), []byte("keep me"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if removeArchived {
+				if err := os.MkdirAll(filepath.Join(archived, "stale"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			req := &csi.DeleteVolumeRequest{VolumeId: newTestVolumeOnDeleteArchive}
+			for _, step := range []string{"initial delete", "retry after controller restart"} {
+				cs := initTestControllerWithOptions(&opts)
+				resp, err := cs.DeleteVolume(t.Context(), req)
+				assert.NoError(t, err, step)
+				assert.NotNil(t, resp, step)
+				assert.NoDirExists(t, source, step)
+				assert.NoDirExists(t, filepath.Join(archived, "stale"), step)
+				data, err := os.ReadFile(filepath.Join(archived, "data"))
+				assert.NoError(t, err, step)
+				assert.Equal(t, "keep me", string(data), step)
+			}
+		})
+	}
+}
+
+func TestDeleteVolumeArchiveSourceLookupError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows reports a non-directory parent as a missing path")
+	}
+	cs := initTestControllerWithOptions(&DriverOptions{WorkingMountDir: t.TempDir(), RemoveArchivedVolumePath: true})
+	mountPath := filepath.Join(cs.Driver.workingMountDir, "uuid")
+	archived := filepath.Join(mountPath, "archived-namespace", "volume")
+	if err := os.MkdirAll(archived, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mountPath, "namespace"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	req := &csi.DeleteVolumeRequest{VolumeId: "test-server#test-base-dir#namespace/volume#uuid#archive"}
+	_, err := cs.DeleteVolume(t.Context(), req)
+	assert.Equal(t, codes.Internal, status.Code(err))
+	assert.DirExists(t, archived)
+}
+
 func TestControllerGetCapabilities(t *testing.T) {
 	cases := []struct {
 		desc        string
