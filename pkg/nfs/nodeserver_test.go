@@ -325,6 +325,84 @@ func TestNodePublishVolume(t *testing.T) {
 
 }
 
+func TestNodePublishVolumeMountPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix permission bits")
+	}
+
+	for _, tc := range []struct {
+		name         string
+		readonly     bool
+		mountFlags   []string
+		mountOptions string
+		wantReadOnly bool
+	}{
+		{name: "writable"},
+		{name: "read-only request", readonly: true, wantReadOnly: true},
+		{name: "read-only request overrides inline rw", readonly: true, mountOptions: "vers=4.1,rw", wantReadOnly: true},
+		{name: "ro mount flag", mountFlags: []string{"vers=4.1", "ro"}, wantReadOnly: true},
+		{name: "inline ro overrides rw", mountFlags: []string{"rw"}, mountOptions: "ro,hard", wantReadOnly: true},
+		{name: "last rw wins", mountFlags: []string{"ro,rw"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := t.TempDir()
+			if err := os.Chmod(target, 0700); err != nil {
+				t.Fatal(err)
+			}
+			mounter := mount.NewFakeMounter(nil)
+			ns := NewNodeServer(NewDriver(&DriverOptions{}), mounter)
+			req := &csi.NodePublishVolumeRequest{
+				VolumeId:   "vol-1",
+				TargetPath: target,
+				Readonly:   tc.readonly,
+				VolumeCapability: &csi.VolumeCapability{
+					AccessType: &csi.VolumeCapability_Mount{
+						Mount: &csi.VolumeCapability_MountVolume{MountFlags: tc.mountFlags},
+					},
+				},
+				VolumeContext: map[string]string{
+					paramServer:           "server",
+					paramShare:            "/share",
+					paramUID:              "1000",
+					mountPermissionsField: "0750",
+					mountOptionsField:     tc.mountOptions,
+				},
+			}
+
+			oldOwner, oldChown := fileOwnerFn, chownPathFn
+			defer func() { fileOwnerFn, chownPathFn = oldOwner, oldChown }()
+			fileOwnerFn = func(string) (int, int, error) { return 0, 0, nil }
+			chownCalls := 0
+			chownPathFn = func(string, int, int) error {
+				chownCalls++
+				return nil
+			}
+
+			for _, step := range []string{"first publish", "already mounted"} {
+				_, err := ns.NodePublishVolume(t.Context(), req)
+				assert.NoError(t, err, step)
+			}
+			if assert.Len(t, mounter.MountPoints, 1) && tc.readonly {
+				opts := mounter.MountPoints[0].Opts
+				if len(opts) == 0 || opts[len(opts)-1] != "ro" {
+					t.Errorf("expected ro as the last mount option, got %v", opts)
+				}
+			}
+			info, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantReadOnly {
+				assert.Equal(t, os.FileMode(0700), info.Mode().Perm())
+				assert.Zero(t, chownCalls)
+			} else {
+				assert.Equal(t, os.FileMode(0750), info.Mode().Perm())
+				assert.Equal(t, 2, chownCalls)
+			}
+		})
+	}
+}
+
 func TestNodePublishVolumeRejectsBlockVolumeCapability(t *testing.T) {
 	ns, err := getTestNodeServer()
 	if err != nil {
