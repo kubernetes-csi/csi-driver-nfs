@@ -73,9 +73,6 @@ func (ns *NodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 	defer ns.Driver.volumeLocks.Release(lockKey)
 
 	mountOptions := volCap.GetMount().GetMountFlags()
-	if req.GetReadonly() {
-		mountOptions = append(mountOptions, "ro")
-	}
 
 	var server, baseDir, subDir string
 	subDirReplaceMap := map[string]string{}
@@ -124,6 +121,12 @@ func (ns *NodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 		}
 	}
 
+	// Append ro last so an inline rw option cannot override a read-only CSI request.
+	if req.GetReadonly() {
+		mountOptions = append(mountOptions, "ro")
+	}
+	readOnly := isReadOnlyMount(mountOptions)
+
 	if server == "" {
 		return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("%v is a required parameter", paramServer))
 	}
@@ -166,7 +169,7 @@ func (ns *NodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 			}
 			// fall through to remount
 		} else {
-			if err := ns.applyUIDGID(targetPath, uid, gid, req.GetReadonly(), req.GetVolumeContext()); err != nil {
+			if err := ns.applyUIDGID(targetPath, uid, gid, readOnly, req.GetVolumeContext()); err != nil {
 				return nil, status.Error(codes.Internal, err.Error())
 			}
 			return &csi.NodePublishVolumeResponse{}, nil
@@ -184,7 +187,9 @@ func (ns *NodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
-	if mountPermissions > 0 {
+	if readOnly {
+		klog.V(2).Infof("skip chmod on targetPath(%s): volume is read-only", targetPath)
+	} else if mountPermissions > 0 {
 		if err := chmodIfPermissionMismatch(targetPath, uint32(mountPermissions)); err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
@@ -192,20 +197,36 @@ func (ns *NodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 		klog.V(2).Infof("skip chmod on targetPath(%s) since mountPermissions is set as 0", targetPath)
 	}
 
-	if err := ns.applyUIDGID(targetPath, uid, gid, req.GetReadonly(), req.GetVolumeContext()); err != nil {
+	if err := ns.applyUIDGID(targetPath, uid, gid, readOnly, req.GetVolumeContext()); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	klog.V(2).Infof("volume(%s) mount %s on %s succeeded", volumeID, source, targetPath)
 	return &csi.NodePublishVolumeResponse{}, nil
 }
 
-// applyUIDGID chowns static PVs after mount. Dynamic volumes are already
-// owned in CreateVolume. Skip read-only publishes: the mount is ro so chown
-// would fail.
+// isReadOnlyMount follows mount's last-option-wins rule across flags and comma-separated options.
+func isReadOnlyMount(mountOptions []string) bool {
+	var readOnly bool
+	for _, flags := range mountOptions {
+		for flag := range strings.SplitSeq(flags, ",") {
+			switch strings.TrimSpace(flag) {
+			case "ro":
+				readOnly = true
+			case "rw":
+				readOnly = false
+			}
+		}
+	}
+	return readOnly
+}
+
 func (ns *NodeServer) mountWithTimeout(source, targetPath string, mountOptions []string) error {
 	return mountNFSWithTimeoutFunc(ns.mounter, source, targetPath, mountOptions, mountTimeoutInSec*time.Second)
 }
 
+// applyUIDGID chowns static PVs after mount. Dynamic volumes are already
+// owned in CreateVolume. Skip read-only publishes: the mount is ro so chown
+// would fail.
 func (ns *NodeServer) applyUIDGID(targetPath string, uid, gid int, readonly bool, volumeContext map[string]string) error {
 	if uid == unsetOwner && gid == unsetOwner {
 		return nil
