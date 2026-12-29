@@ -97,6 +97,9 @@ done
 
 # the glibc name service configuration, needed to resolve NFS server names
 copy_file /etc/nsswitch.conf
+# scanners need both files to match the package records with Debian
+copy_file /etc/os-release
+copy_file /etc/debian_version
 
 # The base image keeps the notices of its own packages and the shared license texts in an archive.
 tar -xzf /usr/share/copyrights.tar.gz -C "${notices}"
@@ -114,7 +117,5 @@ sort -u "${packages}" | while read -r package; do
     mkdir -p "${root}/usr/share/doc/${package}"
     cp -L "${notice}" "${root}/usr/share/doc/${package}/copyright"
 done
-# scanners need both files to match the package records with Debian
-cp -L /etc/os-release /etc/debian_version "${root}/etc/"
 rm -rf "${packages}" "${notices}"
 echo "packages: $(find "${root}/var/lib/dpkg/status.d" -type f -printf '%f ')"
