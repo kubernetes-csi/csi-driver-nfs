@@ -22,6 +22,7 @@ set -eu
 root=$1
 shift
 packages=$(mktemp)
+notices=$(mktemp -d)
 
 # Debian bookworm has a merged /usr: /bin, /sbin and /lib* are links into /usr.
 for dir in etc proc sys dev run tmp var/lib/dpkg/status.d usr/bin usr/sbin usr/lib; do
@@ -39,6 +40,11 @@ ln -s /proc/mounts "${root}/etc/mtab"
 ln -s /run "${root}/var/run"
 
 record_package() {
+    # update-ca-certificates generates this file, so dpkg does not know which package it comes from
+    if [ "$1" = /etc/ssl/certs/ca-certificates.crt ]; then
+        echo ca-certificates >>"${packages}"
+        return
+    fi
     # dpkg may know a file by its /usr path or by the path without /usr
     owner=$(dpkg-query -S "$1" 2>/dev/null || dpkg-query -S "${1#/usr}" 2>/dev/null || dpkg-query -S "/usr$1" 2>/dev/null || true)
     # skip lines like "diversion by dash from: /bin/sh"
@@ -69,7 +75,15 @@ for file in "$@"; do
     /bin/* | /sbin/* | /usr/*)
         # Same as ldd, which is a bash script and the base image has no bash.
         # The loader prints "lib => /path (0x..)" and "/path/ld.so (0x..)".
-        libs=$(LD_TRACE_LOADED_OBJECTS=1 "${file}" | grep -oE '/[^ ]+' | sort -u)
+        if ! trace=$(LD_TRACE_LOADED_OBJECTS=1 "${file}"); then
+            echo "cannot list the shared libraries of ${file}" >&2
+            exit 1
+        fi
+        if echo "${trace}" | grep 'not found' >&2; then
+            echo "missing shared libraries for ${file}" >&2
+            exit 1
+        fi
+        libs=$(echo "${trace}" | grep -oE '/[^ ]+' | sort -u)
         if [ -z "${libs}" ]; then
             echo "no shared libraries found for ${file}" >&2
             exit 1
@@ -84,14 +98,23 @@ done
 # the glibc name service configuration, needed to resolve NFS server names
 copy_file /etc/nsswitch.conf
 
+# The base image keeps the notices of its own packages and the shared license texts in an archive.
+tar -xzf /usr/share/copyrights.tar.gz -C "${notices}"
+mkdir -p "${root}/usr/share"
+cp -a "${notices}/usr/share/common-licenses" "${root}/usr/share/common-licenses"
+
 sort -u "${packages}" | while read -r package; do
     dpkg-query -s "${package}" >"${root}/var/lib/dpkg/status.d/${package}"
-    if [ -e "/usr/share/doc/${package}/copyright" ]; then
-        mkdir -p "${root}/usr/share/doc/${package}"
-        cp -L "/usr/share/doc/${package}/copyright" "${root}/usr/share/doc/${package}/copyright"
+    notice=/usr/share/doc/${package}/copyright
+    [ -e "${notice}" ] || notice=${notices}${notice}
+    if [ ! -e "${notice}" ]; then
+        echo "no copyright notice found for ${package}" >&2
+        exit 1
     fi
+    mkdir -p "${root}/usr/share/doc/${package}"
+    cp -L "${notice}" "${root}/usr/share/doc/${package}/copyright"
 done
 # scanners need both files to match the package records with Debian
 cp -L /etc/os-release /etc/debian_version "${root}/etc/"
-rm -f "${packages}"
+rm -rf "${packages}" "${notices}"
 echo "packages: $(find "${root}/var/lib/dpkg/status.d" -type f -printf '%f ')"
