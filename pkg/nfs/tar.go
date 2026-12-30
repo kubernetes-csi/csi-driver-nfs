@@ -27,7 +27,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
+
+	"k8s.io/klog/v2"
 )
 
 // TarLimits bounds snapshot archive packing and extraction.
@@ -119,6 +120,20 @@ func (l *limitedWriter) Write(p []byte) (int, error) {
 		return n, fmt.Errorf("%w: wrote %d bytes, max %d", ErrArchiveTooLarge, l.n, l.limit)
 	}
 	return n, nil
+}
+
+// tarSkippedOwners counts the extracted entries whose owner could not be
+// restored, so that a restore logs one message instead of one per entry.
+type tarSkippedOwners struct {
+	count    int64
+	firstErr error
+}
+
+func (s *tarSkippedOwners) add(err error) {
+	if s.count == 0 {
+		s.firstErr = err
+	}
+	s.count++
 }
 
 func TarPack(srcDirPath string, dstPath string, enableCompression bool, limits TarLimits) (err error) {
@@ -326,15 +341,17 @@ func TarUnpack(srcPath, dstDirPath string, enableCompression bool, limits TarLim
 
 	tarReader := tar.NewReader(tarDst)
 
-	// Collect directory timestamps to restore after all files are written,
-	// because creating files inside a directory updates the directory's mtime.
-	type dirTimestamp struct {
-		path    string
-		modTime time.Time
-		accTime time.Time
+	// Collect directory owners and timestamps to restore after all files are
+	// written. Creating files inside a directory updates the directory's mtime,
+	// and the restored owner must not be able to replace entries in a directory
+	// that is still being written.
+	type dirMetadata struct {
+		path   string
+		header *tar.Header
 	}
-	var dirTimestamps []dirTimestamp
+	var dirs []dirMetadata
 	var fileCount int64
+	var skippedOwners tarSkippedOwners
 
 	for {
 		var tarHeader *tar.Header
@@ -448,11 +465,7 @@ func TarUnpack(srcPath, dstDirPath string, enableCompression bool, limits TarLim
 					return fmt.Errorf("making directory %s: %w", filePath, err)
 				}
 			}
-			dirTimestamps = append(dirTimestamps, dirTimestamp{
-				path:    filePath,
-				modTime: tarHeader.ModTime,
-				accTime: tarHeader.AccessTime,
-			})
+			dirs = append(dirs, dirMetadata{path: filePath, header: tarHeader})
 			continue
 		}
 
@@ -498,6 +511,9 @@ func TarUnpack(srcPath, dstDirPath string, enableCompression bool, limits TarLim
 			if err := os.Symlink(tarHeader.Linkname, filePath); err != nil {
 				return fmt.Errorf("creating symlink %s: %w", filePath, err)
 			}
+			if err := tarRestorePathOwner(filePath, tarHeader, &skippedOwners); err != nil {
+				return fmt.Errorf("restoring owner of symlink %s: %w", filePath, err)
+			}
 			continue
 		}
 
@@ -510,37 +526,42 @@ func TarUnpack(srcPath, dstDirPath string, enableCompression bool, limits TarLim
 			}
 		}
 
-		if err = tarUnpackFile(filePath, tarReader, tarHeader, limits.MaxFileSize); err != nil {
+		if err = tarUnpackFile(filePath, tarReader, tarHeader, limits.MaxFileSize, &skippedOwners); err != nil {
 			return fmt.Errorf("unpacking file %s: %w", filePath, err)
 		}
 	}
 
-	// Restore directory timestamps deepest-first so that restoring a parent's
+	// Restore directory metadata deepest-first so that restoring a parent's
 	// mtime is not undone by a subsequent Chtimes on a child directory.
-	sort.Slice(dirTimestamps, func(i, j int) bool {
-		return strings.Count(dirTimestamps[i].path, string(os.PathSeparator)) >
-			strings.Count(dirTimestamps[j].path, string(os.PathSeparator))
+	sort.Slice(dirs, func(i, j int) bool {
+		return strings.Count(dirs[i].path, string(os.PathSeparator)) >
+			strings.Count(dirs[j].path, string(os.PathSeparator))
 	})
-	for _, dt := range dirTimestamps {
-		if dt.modTime.IsZero() {
+	for _, dir := range dirs {
+		if err := tarRestorePathOwner(dir.path, dir.header, &skippedOwners); err != nil {
+			return fmt.Errorf("restoring owner of directory %s: %w", dir.path, err)
+		}
+		if dir.header.ModTime.IsZero() {
 			continue
 		}
-		accTime := dt.accTime
+		accTime := dir.header.AccessTime
 		if accTime.IsZero() {
-			accTime = dt.modTime
+			accTime = dir.header.ModTime
 		}
-		if err := os.Chtimes(dt.path, accTime, dt.modTime); err != nil {
-			return fmt.Errorf("restoring timestamps for directory %s: %w", dt.path, err)
+		if err := os.Chtimes(dir.path, accTime, dir.header.ModTime); err != nil {
+			return fmt.Errorf("restoring timestamps for directory %s: %w", dir.path, err)
 		}
+	}
+
+	if skippedOwners.count > 0 {
+		klog.Warningf("could not restore the owner of %d entries from %s, first error: %v", skippedOwners.count, srcPath, skippedOwners.firstErr)
 	}
 
 	return nil
 }
 
-func tarUnpackFile(dstFileName string, src io.Reader, header *tar.Header, maxFileSize int64) (err error) {
-	srcFileInfo := header.FileInfo()
-
-	if err = tarWriteFile(dstFileName, src, srcFileInfo, maxFileSize); err != nil {
+func tarUnpackFile(dstFileName string, src io.Reader, header *tar.Header, maxFileSize int64, skippedOwners *tarSkippedOwners) (err error) {
+	if err = tarWriteFile(dstFileName, src, header, maxFileSize, skippedOwners); err != nil {
 		return err
 	}
 
@@ -560,7 +581,8 @@ func tarUnpackFile(dstFileName string, src io.Reader, header *tar.Header, maxFil
 	return nil
 }
 
-func tarWriteFile(dstFileName string, src io.Reader, srcFileInfo fs.FileInfo, maxFileSize int64) (err error) {
+func tarWriteFile(dstFileName string, src io.Reader, header *tar.Header, maxFileSize int64, skippedOwners *tarSkippedOwners) (err error) {
+	srcFileInfo := header.FileInfo()
 	if srcFileInfo.Mode().IsRegular() {
 		if srcFileInfo.Size() < 0 || (maxFileSize > 0 && srcFileInfo.Size() > maxFileSize) {
 			return fmt.Errorf("%w: %s is %d bytes, max %d", ErrFileTooLarge, dstFileName, srcFileInfo.Size(), maxFileSize)
@@ -590,6 +612,10 @@ func tarWriteFile(dstFileName string, src io.Reader, srcFileInfo fs.FileInfo, ma
 
 	if srcFileInfo.Mode().IsRegular() && n != srcFileInfo.Size() {
 		return fmt.Errorf("written size check failed for %s: wrote %d, want %d", dstFileName, n, srcFileInfo.Size())
+	}
+
+	if err = tarRestoreFileOwner(dstFile, header, skippedOwners); err != nil {
+		return fmt.Errorf("restoring owner of %s: %w", dstFileName, err)
 	}
 
 	return nil

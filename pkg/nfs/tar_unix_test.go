@@ -19,6 +19,7 @@ limitations under the License.
 package nfs
 
 import (
+	"archive/tar"
 	"errors"
 	"io"
 	"os"
@@ -107,5 +108,139 @@ func TestTarPackRejectsFIFOSource(t *testing.T) {
 	err := TarPack(src, archive, false, TarLimits{})
 	if err == nil {
 		t.Fatal("expected TarPack to reject FIFO source entry, got nil")
+	}
+}
+
+func TestTarUnpackPreservesOwnership(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("changing file ownership requires root")
+	}
+	owners := map[string][2]int{
+		".":        {1001, 2001},
+		"dir":      {1002, 2002},
+		"dir/file": {1003, 2003},
+		"rootfile": {0, 0},
+		"link":     {1004, 2004},
+		"dangling": {1005, 2005},
+	}
+
+	src := t.TempDir()
+	if err := os.Mkdir(filepath.Join(src, "dir"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"dir/file", "rootfile"} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Chowning through this link would change the owner of rootfile.
+	if err := os.Symlink("rootfile", filepath.Join(src, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing", filepath.Join(src, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	for name, owner := range owners {
+		if err := os.Lchown(filepath.Join(src, name), owner[0], owner[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, compression := range []bool{true, false} {
+		archive := filepath.Join(t.TempDir(), "snap")
+		if err := TarPack(src, archive, compression, TarLimits{}); err != nil {
+			t.Fatal(err)
+		}
+		dst := t.TempDir()
+		if err := TarUnpack(archive, dst, compression, TarLimits{}); err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range owners {
+			uid, gid, err := fileOwner(filepath.Join(dst, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if uid != want[0] || gid != want[1] {
+				t.Errorf("compression=%v: %s is owned by %d:%d, want %d:%d", compression, name, uid, gid, want[0], want[1])
+			}
+		}
+	}
+}
+
+// The restored owner must not get access to a directory while entries are still
+// being written to it.
+func TestTarUnpackRestoresDirectoryOwnerLast(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("changing file ownership requires root")
+	}
+	archive := filepath.Join(t.TempDir(), "snap.tar")
+	f, err := os.Create(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	for _, h := range []*tar.Header{
+		{Name: "dir", Typeflag: tar.TypeDir, Mode: 0755, Uid: 1001, Gid: 2001},
+		// Unsupported, so the restore stops after the directory was created.
+		{Name: "dir/fifo", Typeflag: tar.TypeFifo, Mode: 0644, Uid: 1001, Gid: 2001},
+	} {
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(tw.Close(), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := t.TempDir()
+	if err := TarUnpack(archive, dst, false, TarLimits{}); err == nil {
+		t.Fatal("expected an error for the FIFO entry")
+	}
+	uid, gid, err := fileOwner(filepath.Join(dst, "dir"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uid != 0 || gid != 0 {
+		t.Fatalf("directory is owned by %d:%d before the restore finished", uid, gid)
+	}
+}
+
+// A restore must still succeed when the driver may not change ownership, for
+// example on an export with root_squash.
+func TestTarUnpackWithoutChownPermission(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root may change file ownership")
+	}
+	archive := filepath.Join(t.TempDir(), "snap.tar")
+	f, err := os.Create(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := os.Getuid() + 1
+	tw := tar.NewWriter(f)
+	for _, h := range []*tar.Header{
+		{Name: "dir", Typeflag: tar.TypeDir, Mode: 0755, Uid: other, Gid: other},
+		{Name: "dir/file", Typeflag: tar.TypeReg, Mode: 0644, Uid: other, Gid: other, Size: 4},
+		{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "dir/file", Mode: 0777, Uid: other, Gid: other},
+	} {
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			if _, err := tw.Write([]byte("data")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := errors.Join(tw.Close(), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := t.TempDir()
+	if err := TarUnpack(archive, dst, false, TarLimits{}); err != nil {
+		t.Fatalf("restore without permission to chown: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, "link")); err != nil || string(got) != "data" {
+		t.Fatalf("restored content = %q, %v", got, err)
 	}
 }
