@@ -636,6 +636,8 @@ func (cs *ControllerServer) useTarCommandForSnapshot(limits TarLimits) bool {
 	return true
 }
 
+// copyFromSnapshot expects dstVol to be mounted by the caller. It must not
+// unmount it, because CreateVolume still sets the owner after the copy.
 func (cs *ControllerServer) copyFromSnapshot(ctx context.Context, req *csi.CreateVolumeRequest, dstVol *nfsVolume) error {
 	snap, err := getNfsSnapFromID(req.VolumeContentSource.GetSnapshot().GetSnapshotId())
 	if err != nil {
@@ -654,14 +656,6 @@ func (cs *ControllerServer) copyFromSnapshot(ctx context.Context, req *csi.Creat
 	defer func() {
 		if err = cs.internalUnmount(ctx, snapVol); err != nil {
 			klog.Warningf("failed to unmount src nfs server after snapshot volume copy: %v", err)
-		}
-	}()
-	if err = cs.internalMount(ctx, dstVol, nil, volCap); err != nil {
-		return status.Errorf(codes.Internal, "failed to mount dst nfs server for snapshot volume copy: %v", err)
-	}
-	defer func() {
-		if err = cs.internalUnmount(ctx, dstVol); err != nil {
-			klog.Warningf("failed to unmount dst nfs server after snapshot volume copy: %v", err)
 		}
 	}()
 
