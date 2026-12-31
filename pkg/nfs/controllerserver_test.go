@@ -31,6 +31,7 @@ import (
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -485,8 +486,22 @@ func TestDeleteVolumeArchiveRetry(t *testing.T) {
 			for _, step := range []string{"initial delete", "retry after controller restart"} {
 				cs := initTestControllerWithOptions(&opts)
 				resp, err := cs.DeleteVolume(t.Context(), req)
-				assert.NoError(t, err, step)
-				assert.NotNil(t, resp, step)
+				if runtime.GOOS != "linux" {
+					require.Equal(t, codes.FailedPrecondition, status.Code(err), step)
+					require.Nil(t, resp, step)
+					data, readErr := os.ReadFile(filepath.Join(source, "data"))
+					require.NoError(t, readErr, step)
+					require.Equal(t, "keep me", string(data), step)
+					if removeArchived {
+						require.DirExists(t, filepath.Join(archived, "stale"), step)
+					} else {
+						require.NoDirExists(t, archived, step)
+					}
+					require.NoFileExists(t, archiveLockPath(mountPath, testCSIVolume), step)
+					continue
+				}
+				require.NoError(t, err, step)
+				require.NotNil(t, resp, step)
 				assert.NoDirExists(t, source, step)
 				assert.NoDirExists(t, filepath.Join(archived, "stale"), step)
 				data, err := os.ReadFile(filepath.Join(archived, "data"))
@@ -498,9 +513,6 @@ func TestDeleteVolumeArchiveRetry(t *testing.T) {
 }
 
 func TestDeleteVolumeArchiveSourceLookupError(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows reports a non-directory parent as a missing path")
-	}
 	cs := initTestControllerWithOptions(&DriverOptions{WorkingMountDir: t.TempDir(), RemoveArchivedVolumePath: true})
 	mountPath := filepath.Join(cs.Driver.workingMountDir, "uuid")
 	archived := filepath.Join(mountPath, "archived-namespace", "volume")
@@ -512,8 +524,17 @@ func TestDeleteVolumeArchiveSourceLookupError(t *testing.T) {
 	}
 
 	req := &csi.DeleteVolumeRequest{VolumeId: "test-server#test-base-dir#namespace/volume#uuid#archive"}
-	_, err := cs.DeleteVolume(t.Context(), req)
-	assert.Equal(t, codes.Internal, status.Code(err))
+	resp, err := cs.DeleteVolume(t.Context(), req)
+	if runtime.GOOS == "linux" {
+		// Linux acquires the shared lock, then encounters the non-directory parent.
+		assert.Equal(t, codes.Internal, status.Code(err))
+	} else {
+		// Unsupported platforms fail before inspecting or mutating either path.
+		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+		assert.NoFileExists(t, archiveLockPath(mountPath, "namespace/volume"))
+	}
+	assert.Nil(t, resp)
+	assert.FileExists(t, filepath.Join(mountPath, "namespace"))
 	assert.DirExists(t, archived)
 }
 
