@@ -569,7 +569,13 @@ func validateCompletedArchive(ctx context.Context, file io.Reader, snapshotID, s
 	var count int64
 	for {
 		before := tail.bytes
+		// Next consumes PAX/GNU records internally, so returned-header limits
+		// alone do not bound compressed metadata chains. Cap decompressed
+		// bytes during each Next call, including padding from the prior entry.
+		tail.headerRemaining = maxSnapshotHeaderBytes
+		tail.readingHeader = true
 		h, err := tr.Next()
+		tail.readingHeader = false
 		if err == io.EOF {
 			if tail.bytes-before < 1024 {
 				return false, fmt.Errorf("incomplete tar end blocks")
@@ -604,19 +610,39 @@ func validateCompletedArchive(ctx context.Context, file io.Reader, snapshotID, s
 	return compression, ctx.Err()
 }
 
+// Snapshot headers need only filesystem names and the request identity. Allow
+// up to 1 MiB of headers/extended metadata per entry, independently of payload
+// limits; applying MaxFileSize here would reject valid tiny-file snapshots.
+const maxSnapshotHeaderBytes = 1 << 20
+
+var errSnapshotMetadataTooLarge = errors.New("snapshot tar metadata exceeds per-entry limit")
+
 type archiveTailReader struct {
-	reader   io.Reader
-	zeros    int
-	bytes    int64
-	trailing bool
+	reader          io.Reader
+	zeros           int
+	bytes           int64
+	trailing        bool
+	readingHeader   bool
+	headerRemaining int64
 }
 
 func (r *archiveTailReader) Read(p []byte) (int, error) {
+	if r.readingHeader {
+		if r.headerRemaining == 0 {
+			return 0, errSnapshotMetadataTooLarge
+		}
+		if int64(len(p)) > r.headerRemaining {
+			p = p[:r.headerRemaining]
+		}
+	}
 	if r.trailing && len(p) > 1 {
 		p = p[:1]
 	}
 	n, err := r.reader.Read(p)
 	r.bytes += int64(n)
+	if r.readingHeader {
+		r.headerRemaining -= int64(n)
+	}
 	if r.trailing && n > 0 {
 		return n, fmt.Errorf("unexpected data after tar end blocks")
 	}

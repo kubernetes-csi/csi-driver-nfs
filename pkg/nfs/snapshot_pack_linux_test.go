@@ -1471,3 +1471,127 @@ func TestSnapshotFilesystemFailureStatus(t *testing.T) {
 		t.Fatalf("invalid contents: %v, want AlreadyExists", err)
 	}
 }
+
+// Extended tar records are hidden by tar.Reader.Next. Their decompressed bytes
+// must be bounded even if the only visible entry is an empty matching root.
+func TestSnapshotCompletionHiddenMetadata(t *testing.T) {
+	var root bytes.Buffer
+	if err := writeTarArchive(&root, false, TarLimits{}, func(tw *tar.Writer) error {
+		return tw.WriteHeader(&tar.Header{Name: ".", Typeflag: tar.TypeDir, Mode: 0700, Format: tar.FormatPAX, PAXRecords: map[string]string{snapshotIDKey: "id", snapshotSourceKey: "source"}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []byte{tar.TypeXHeader, tar.TypeGNULongName, tar.TypeGNULongLink} {
+		var payload string
+		if kind == tar.TypeXHeader {
+			value := "comment=" + strings.Repeat("x", 64<<10) + "\n"
+			size := len(value) + 2
+			for {
+				payload = fmt.Sprintf("%d %s", size, value)
+				if len(payload) == size {
+					break
+				}
+				size = len(payload)
+			}
+		} else {
+			payload = "." + strings.Repeat("\x00", 64<<10)
+		}
+		// tar.Writer intentionally disallows explicit special headers. Build a
+		// regular USTAR header, then set its type and recompute the checksum.
+		var record bytes.Buffer
+		tw := tar.NewWriter(&record)
+		if err := tw.WriteHeader(&tar.Header{Name: "metadata", Mode: 0600, Size: int64(len(payload)), Format: tar.FormatUSTAR}); err != nil {
+			t.Fatal(err)
+		}
+		header := append([]byte(nil), record.Bytes()...)
+		header[156] = kind
+		copy(header[148:156], "        ")
+		var sum int
+		for _, b := range header {
+			sum += int(b)
+		}
+		copy(header[148:156], fmt.Sprintf("%06o\x00 ", sum))
+		special := append(header, []byte(payload)...)
+		special = append(special, make([]byte, (512-len(payload)%512)%512)...)
+		for _, records := range []int{1, 256} {
+			for _, compression := range []bool{false, true} {
+				t.Run(fmt.Sprintf("type=%c/records=%d/gzip=%v", kind, records, compression), func(t *testing.T) {
+					data := append(bytes.Repeat(special, records), root.Bytes()...)
+					// Confirm this is syntactically valid tar, not a malformed
+					// fixture rejected before exercising the metadata budget.
+					tr := tar.NewReader(bytes.NewReader(data))
+					h, err := tr.Next()
+					if err != nil || h.Name != "." || h.PAXRecords[snapshotIDKey] != "id" {
+						t.Fatalf("fixture root: %v, %v", h, err)
+					}
+					if _, err := tr.Next(); err != io.EOF {
+						t.Fatalf("fixture end: %v", err)
+					}
+					if compression {
+						var out bytes.Buffer
+						gz := gzip.NewWriter(&out)
+						if _, err := gz.Write(data); err != nil {
+							t.Fatal(err)
+						}
+						if err := gz.Close(); err != nil {
+							t.Fatal(err)
+						}
+						data = out.Bytes()
+					}
+					reader := bytes.NewReader(data)
+					got, err := validateCompletedArchive(context.Background(), reader, "id", "source", TarLimits{MaxFiles: 1, MaxFileSize: 1, MaxArchiveSize: int64(len(data))})
+					if records == 1 {
+						if err != nil || got != compression {
+							t.Fatalf("valid metadata: compression=%v err=%v", got, err)
+						}
+					} else {
+						if !errors.Is(err, errSnapshotMetadataTooLarge) {
+							t.Fatalf("metadata chain: %v", err)
+						}
+						if reader.Len() == 0 {
+							t.Error("drained entire metadata chain")
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestArchiveHeaderReadBound(t *testing.T) {
+	reader := bytes.NewReader(make([]byte, 2*maxSnapshotHeaderBytes))
+	tail := &archiveTailReader{reader: reader, readingHeader: true, headerRemaining: maxSnapshotHeaderBytes}
+	if _, err := io.Copy(io.Discard, tail); !errors.Is(err, errSnapshotMetadataTooLarge) {
+		t.Fatalf("header bound: %v", err)
+	}
+	if tail.bytes != maxSnapshotHeaderBytes || reader.Len() != maxSnapshotHeaderBytes {
+		t.Fatalf("header read exceeded budget: bytes=%d remaining=%d", tail.bytes, reader.Len())
+	}
+}
+
+func TestSnapshotCompletionHeaderBudgetResets(t *testing.T) {
+	for _, compression := range []bool{false, true} {
+		var archive bytes.Buffer
+		payload := bytes.Repeat([]byte("x"), 2*maxSnapshotHeaderBytes)
+		if err := writeTarArchive(&archive, compression, TarLimits{}, func(tw *tar.Writer) error {
+			if err := tw.WriteHeader(&tar.Header{Name: ".", Typeflag: tar.TypeDir, Mode: 0700, Format: tar.FormatPAX, PAXRecords: map[string]string{snapshotIDKey: "id", snapshotSourceKey: "source"}}); err != nil {
+				return err
+			}
+			for _, name := range []string{"first", "second", "third"} {
+				if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(payload)), Format: tar.FormatPAX, PAXRecords: map[string]string{"comment": strings.Repeat("x", maxSnapshotHeaderBytes/2)}}); err != nil {
+					return err
+				}
+				if _, err := tw.Write(payload); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := validateCompletedArchive(context.Background(), bytes.NewReader(archive.Bytes()), "id", "source", TarLimits{MaxFiles: 4, MaxFileSize: int64(len(payload)), MaxArchiveSize: int64(archive.Len())})
+		if err != nil || got != compression {
+			t.Fatalf("per-entry metadata budget or independent payload: compression=%v err=%v", got, err)
+		}
+	}
+}
