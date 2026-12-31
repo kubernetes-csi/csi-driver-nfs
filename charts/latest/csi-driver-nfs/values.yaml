@@ -128,6 +128,13 @@ nodeDriverRegistrar:
     periodSeconds: 20
     failureThreshold: 2
 
+# securityContext of the sidecars in the controller and node pods. If runAsGroup is set, the
+# driver gives its CSI socket to that group so that the sidecars can run as non-root, e.g.
+#   runAsNonRoot: true
+#   runAsUser: 65532
+#   runAsGroup: 65532
+sidecarSecurityContext: {}
+
 node:
   name: csi-nfs-node
   # Let the pod sandbox reap orphaned mount helpers after a timeout.

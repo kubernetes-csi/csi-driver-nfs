@@ -17,3 +17,10 @@ labels:
 {{ toYaml .Values.customLabels | indent 2 -}}
   {{- end }}
 {{- end -}}
+
+{{/* securityContext of a sidecar: its defaults with .Values.sidecarSecurityContext on top */}}
+{{- define "nfs.sidecarSecurityContext" -}}
+{{- $context := dict "capabilities" (dict "drop" (list "ALL")) -}}
+{{- $context = mergeOverwrite $context .defaults (deepCopy (.root.Values.sidecarSecurityContext | default dict)) -}}
+{{- toYaml $context -}}
+{{- end -}}

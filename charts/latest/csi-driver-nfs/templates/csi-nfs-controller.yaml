@@ -83,11 +83,7 @@ spec:
             - mountPath: /csi
               name: socket-dir
           resources: {{- toYaml .Values.controller.resources.csiProvisioner | nindent 12 }}
-          securityContext:
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop:
-              - ALL
+          securityContext: {{- include "nfs.sidecarSecurityContext" (dict "root" . "defaults" (dict "readOnlyRootFilesystem" true)) | nindent 12 }}
         - name: csi-resizer
 {{- if hasPrefix "/" .Values.image.csiResizer.repository }}
           image: "{{ .Values.image.baseRepo }}{{ .Values.image.csiResizer.repository }}:{{ .Values.image.csiResizer.tag }}"
@@ -109,10 +105,7 @@ spec:
             - name: socket-dir
               mountPath: /csi
           resources: {{- toYaml .Values.controller.resources.csiResizer | nindent 12 }}
-          securityContext:
-            capabilities:
-              drop:
-              - ALL
+          securityContext: {{- include "nfs.sidecarSecurityContext" (dict "root" . "defaults" dict) | nindent 12 }}
 {{- if .Values.controller.enableSnapshotter }}
         - name: csi-snapshotter
 {{- if hasPrefix "/" .Values.image.csiSnapshotter.repository }}
@@ -135,10 +128,7 @@ spec:
           volumeMounts:
             - name: socket-dir
               mountPath: /csi
-          securityContext:
-            capabilities:
-              drop:
-              - ALL
+          securityContext: {{- include "nfs.sidecarSecurityContext" (dict "root" . "defaults" dict) | nindent 12 }}
 {{- end }}
         - name: liveness-probe
 {{- if hasPrefix "/" .Values.image.livenessProbe.repository }}
@@ -156,11 +146,7 @@ spec:
             - name: socket-dir
               mountPath: /csi
           resources: {{- toYaml .Values.controller.resources.livenessProbe | nindent 12 }}
-          securityContext:
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop:
-              - ALL
+          securityContext: {{- include "nfs.sidecarSecurityContext" (dict "root" . "defaults" (dict "readOnlyRootFilesystem" true)) | nindent 12 }}
         - name: nfs
 {{- if hasPrefix "/" .Values.image.nfs.repository }}
           image: "{{ .Values.image.baseRepo }}{{ .Values.image.nfs.repository }}:{{ .Values.image.nfs.tag }}"
@@ -188,6 +174,9 @@ spec:
             - "--max-snapshot-archive-size={{ .Values.controller.maxSnapshotArchiveSize | default 0 }}"
             - "--max-snapshot-file-size={{ .Values.controller.maxSnapshotFileSize | default 0 }}"
             - "--max-snapshot-files={{ .Values.controller.maxSnapshotFiles | default 0 }}"
+{{- with (.Values.sidecarSecurityContext | default dict).runAsGroup }}
+            - "--sidecar-gid={{ int64 . }}"
+{{- end }}
           env:
             - name: NODE_ID
               valueFrom:
