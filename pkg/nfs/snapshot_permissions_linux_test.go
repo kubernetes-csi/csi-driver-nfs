@@ -57,7 +57,7 @@ func TestSnapshotWriteSearchOnlyParents(t *testing.T) {
 				}
 				retry, err := existingSnapshot(context.Background(), dst, subdir, snap, "source-id", TarLimits{})
 				if err != nil || retry != size {
-					t.Fatalf("retry: %d, %v; want %d", retry, err, size)
+					t.Fatalf("retry: %+v, %v; want %+v", retry, err, size)
 				}
 				info, err := os.Stat(parent)
 				if err != nil || info.Mode().Perm() != 0300 {

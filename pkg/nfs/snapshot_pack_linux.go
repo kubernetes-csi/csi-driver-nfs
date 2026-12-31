@@ -32,6 +32,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -386,22 +387,22 @@ func packArchive(srcPath, dstPath string, compression bool, limits TarLimits) er
 	return err
 }
 
-func packSnapshot(srcMount, srcSubdir, dstMount, dstSubdir string, snap *nfsSnapshot, sourceID string, compression bool, limits TarLimits) (int64, error) {
+func packSnapshot(srcMount, srcSubdir, dstMount, dstSubdir string, snap *nfsSnapshot, sourceID string, compression bool, limits TarLimits) (snapshotMetadata, error) {
 	return packSnapshotContext(context.Background(), srcMount, srcSubdir, dstMount, dstSubdir, snap, sourceID, compression, limits)
 }
 
-func packSnapshotContext(ctx context.Context, srcMount, srcSubdir, dstMount, dstSubdir string, snap *nfsSnapshot, sourceID string, compression bool, limits TarLimits) (int64, error) {
+func packSnapshotContext(ctx context.Context, srcMount, srcSubdir, dstMount, dstSubdir string, snap *nfsSnapshot, sourceID string, compression bool, limits TarLimits) (snapshotMetadata, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	clean := filepath.Clean(dstSubdir)
 	if clean == "." || filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") {
-		return 0, fmt.Errorf("invalid snapshot directory")
+		return snapshotMetadata{}, fmt.Errorf("invalid snapshot directory")
 	}
 	parent, leaf := filepath.Dir(clean), filepath.Base(clean)
 	proc, src, dst, p, err := openPackRoots(srcMount, srcSubdir, dstMount, parent, limits)
 	if err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	defer unix.Close(proc)
 	defer src.Close()
@@ -413,25 +414,25 @@ func packSnapshotContext(ctx context.Context, srcMount, srcSubdir, dstMount, dst
 	p.ctx = ctx
 	stage, err := newArchiveStage(dst, snap.archiveName(compression))
 	if err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	defer stage.cleanup()
 	if err := writeTarArchive(stage.file, compression, limits, func(tw *tar.Writer) error { return p.entry(tw, src, ".", ".", nil) }); err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	_, err = finishArchive(stage.file)
 	stage.file = nil
 	if err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	return stage.publish(ctx, proc, dst, leaf, snap, sourceID, limits, unix.Renameat)
 }
 
 // rename is injected per operation only for deterministic lost-reply tests.
-func (s *archiveStage) publish(ctx context.Context, proc int, dst *os.File, leaf string, snap *nfsSnapshot, sourceID string, limits TarLimits, rename func(int, string, int, string) error) (int64, error) {
+func (s *archiveStage) publish(ctx context.Context, proc int, dst *os.File, leaf string, snap *nfsSnapshot, sourceID string, limits TarLimits, rename func(int, string, int, string) error) (snapshotMetadata, error) {
 	// A completed nonempty directory cannot replace a nonempty destination.
 	// On any attempted rename, the candidate fd might now be published: do not
 	// remove its contents even after an ambiguous NFS error or validation failure.
@@ -447,86 +448,88 @@ func (s *archiveStage) publish(ctx context.Context, proc int, dst *os.File, leaf
 		return existing, nil
 	}
 	if errors.Is(checkErr, context.Canceled) || errors.Is(checkErr, context.DeadlineExceeded) || errors.Is(checkErr, errSnapshotConflict) || err == nil {
-		return 0, checkErr
+		return snapshotMetadata{}, checkErr
 	}
-	return 0, err
+	return snapshotMetadata{}, err
 }
 
-func snapshotAt(ctx context.Context, proc int, parent *os.File, leaf string, snap *nfsSnapshot, sourceID string, limits TarLimits) (int64, error) {
+func snapshotAt(ctx context.Context, proc int, parent *os.File, leaf string, snap *nfsSnapshot, sourceID string, limits TarLimits) (snapshotMetadata, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	dir, err := openCloneDir(int(parent.Fd()), leaf, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, err
+			return snapshotMetadata{}, err
 		}
 		if errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
-			return 0, fmt.Errorf("%w: snapshot directory: %w", errSnapshotConflict, err)
+			return snapshotMetadata{}, fmt.Errorf("%w: snapshot directory: %w", errSnapshotConflict, err)
 		}
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	defer dir.Close()
 	return completedSnapshot(ctx, proc, dir, snap, sourceID, limits)
 }
 
-func completedSnapshot(ctx context.Context, proc int, dst *os.File, snap *nfsSnapshot, sourceID string, limits TarLimits) (int64, error) {
+func completedSnapshot(ctx context.Context, proc int, dst *os.File, snap *nfsSnapshot, sourceID string, limits TarLimits) (snapshotMetadata, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	// No marker is trusted as provenance. Require exactly the expected archive,
 	// then validate its pinned regular inode, complete format and request identity.
 	names, err := dst.Readdirnames(2)
 	if err != nil && err != io.EOF {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	if len(names) == 0 {
-		return 0, os.ErrNotExist
+		return snapshotMetadata{}, os.ErrNotExist
 	}
 	if len(names) != 1 || (names[0] != snap.archiveName(false) && names[0] != snap.archiveName(true)) {
-		return 0, fmt.Errorf("%w: unexpected snapshot entries", errSnapshotConflict)
+		return snapshotMetadata{}, fmt.Errorf("%w: unexpected snapshot entries", errSnapshotConflict)
 	}
 	pin, err := unix.Openat(int(dst.Fd()), names[0], unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	defer unix.Close(pin)
 	var st unix.Stat_t
 	if err := unix.Fstat(pin, &st); err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return 0, fmt.Errorf("%w: archive is not regular", errSnapshotConflict)
+		return snapshotMetadata{}, fmt.Errorf("%w: archive is not regular", errSnapshotConflict)
 	}
 	if limits.MaxArchiveSize > 0 && st.Size > limits.MaxArchiveSize {
-		return 0, ErrArchiveTooLarge
+		return snapshotMetadata{}, ErrArchiveTooLarge
 	}
 	file, _, err := openCloneRegularAt(pin, &st, proc)
 	if err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	defer file.Close()
 	compression, err := validateSnapshotArchive(ctx, file, snap.id, sourceID, limits)
 	if err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	var after, visible unix.Stat_t
 	if err := unix.Fstat(int(file.Fd()), &after); err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	if st.Size != after.Size || st.Mtim != after.Mtim {
-		return 0, fmt.Errorf("%w: archive changed while validating", errSnapshotConflict)
+		return snapshotMetadata{}, fmt.Errorf("%w: archive changed while validating", errSnapshotConflict)
 	}
 	if err := unix.Fstatat(int(dst.Fd()), names[0], &visible, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	if visible.Mode&unix.S_IFMT != unix.S_IFREG || !sameCloneDirectory(&st, &visible) {
-		return 0, fmt.Errorf("%w: archive replaced while validating", errSnapshotConflict)
+		return snapshotMetadata{}, fmt.Errorf("%w: archive replaced while validating", errSnapshotConflict)
 	}
 	if names[0] != snap.archiveName(compression) {
-		return 0, fmt.Errorf("%w: archive format differs from name", errSnapshotConflict)
+		return snapshotMetadata{}, fmt.Errorf("%w: archive format differs from name", errSnapshotConflict)
 	}
-	return st.Size, nil
+	// The final write time belongs to the validated archive inode, survives
+	// directory publication and controller restarts, and is unchanged by reads.
+	return snapshotMetadata{size: st.Size, creationTime: time.Unix(st.Mtim.Unix())}, nil
 }
 
 // validateSnapshotArchive distinguishes invalid contents from unavailable storage.
@@ -657,13 +660,13 @@ func (r *archiveTailReader) Read(p []byte) (int, error) {
 }
 
 // A ready retry needs only the snapshot export, not a new source mount.
-func existingSnapshot(ctx context.Context, dstMount, dstSubdir string, snap *nfsSnapshot, sourceID string, limits TarLimits) (int64, error) {
+func existingSnapshot(ctx context.Context, dstMount, dstSubdir string, snap *nfsSnapshot, sourceID string, limits TarLimits) (snapshotMetadata, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	proc, err := openCloneProc("/proc/self/fd")
 	if err != nil {
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	defer unix.Close(proc)
 	dst, err := openCloneRoot(dstMount, dstSubdir, false)
@@ -674,10 +677,10 @@ func existingSnapshot(ctx context.Context, dstMount, dstSubdir string, snap *nfs
 			mount, mountErr := openCloneDirFlags(unix.AT_FDCWD, dstMount, false, 0, unix.O_PATH)
 			if mountErr == nil {
 				mount.Close()
-				return 0, fmt.Errorf("%w: snapshot path is not a directory: %w", errSnapshotConflict, err)
+				return snapshotMetadata{}, fmt.Errorf("%w: snapshot path is not a directory: %w", errSnapshotConflict, err)
 			}
 		}
-		return 0, err
+		return snapshotMetadata{}, err
 	}
 	defer dst.Close()
 	return completedSnapshot(ctx, proc, dst, snap, sourceID, limits)

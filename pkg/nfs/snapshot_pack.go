@@ -16,7 +16,10 @@ limitations under the License.
 
 package nfs
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 var errSnapshotUnsupported = errors.New("snapshot creation requires Linux descriptor-relative filesystem operations")
 
@@ -26,3 +29,10 @@ const (
 	snapshotSourceKey = "CSI.snapshot.source"
 	snapshotIDKey     = "CSI.snapshot.id"
 )
+
+// snapshotMetadata describes the same validated archive for both new snapshots
+// and idempotent retries. No process-local state is needed to recover it.
+type snapshotMetadata struct {
+	size         int64
+	creationTime time.Time
+}

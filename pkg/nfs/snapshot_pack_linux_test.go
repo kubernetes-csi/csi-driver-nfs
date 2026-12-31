@@ -38,6 +38,7 @@ import (
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func snapshotWrite(t *testing.T, name, data string) {
@@ -254,7 +255,7 @@ func TestSnapshotRetryAndConflict(t *testing.T) {
 			src, dst := t.TempDir(), t.TempDir()
 			snapshotWrite(t, filepath.Join(src, "data"), "original")
 			snap := &nfsSnapshot{id: "snapshot-id", src: "source"}
-			create := func(source string, compress bool) (int64, error) {
+			create := func(source string, compress bool) (snapshotMetadata, error) {
 				return packSnapshot(src, ".", dst, "snapshot", snap, source, compress, TarLimits{})
 			}
 			size, err := create("source-id", compression)
@@ -269,7 +270,7 @@ func TestSnapshotRetryAndConflict(t *testing.T) {
 			snapshotWrite(t, filepath.Join(src, "data"), "changed")
 			again, err := create("source-id", !compression)
 			if err != nil || size != again {
-				t.Fatalf("retry: size %d/%d, %v", size, again, err)
+				t.Fatalf("retry: metadata %+v/%+v, %v", size, again, err)
 			}
 			second, err := os.Stat(archive)
 			if err != nil || !os.SameFile(first, second) {
@@ -447,6 +448,59 @@ func TestSnapshotCreationIgnoresExternalTar(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(cs.Driver.workingMountDir, "source-volume")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("retry mounted source: %v", err)
+	}
+}
+
+// A fresh controller must recover the exact original response from the archive,
+// without consulting the source or generating a new creation timestamp.
+func TestSnapshotCreationTimeSurvivesRetry(t *testing.T) {
+	for _, compression := range []bool{false, true} {
+		t.Run(fmt.Sprint(compression), func(t *testing.T) {
+			cs := initTestController(t)
+			cs.Driver.workingMountDir = t.TempDir()
+			cs.Driver.enableSnapshotCompression = compression
+			source := filepath.Join(cs.Driver.workingMountDir, "source-volume", "data")
+			if err := os.MkdirAll(source, 0700); err != nil {
+				t.Fatal(err)
+			}
+			snapshotWrite(t, filepath.Join(source, "file"), "original")
+			req := &csi.CreateSnapshotRequest{Name: "snapshot", SourceVolumeId: "server#share#data#source-volume"}
+			first, err := cs.CreateSnapshot(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			archive := filepath.Join(cs.Driver.workingMountDir, "snapshot", "snapshot", (&nfsSnapshot{src: "source-volume"}).archiveName(compression))
+			info, err := os.Stat(archive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ts := first.Snapshot.CreationTime; ts == nil || !ts.IsValid() || !ts.AsTime().Equal(info.ModTime()) {
+				t.Fatalf("creation time %v does not match completed archive time %v", ts, info.ModTime())
+			}
+
+			// Changed source data and compression settings must not affect retries.
+			snapshotWrite(t, filepath.Join(source, "file"), "changed")
+			cs.Driver.enableSnapshotCompression = !compression
+			again, err := cs.CreateSnapshot(context.Background(), req)
+			if err != nil || !proto.Equal(first, again) {
+				t.Fatalf("retry response changed: first=%v, retry=%v, err=%v", first, again, err)
+			}
+
+			// Simulate a restart with no source available or cached metadata.
+			if err := os.RemoveAll(filepath.Dir(source)); err != nil {
+				t.Fatal(err)
+			}
+			restarted := initTestController(t)
+			restarted.Driver.workingMountDir = cs.Driver.workingMountDir
+			restarted.Driver.enableSnapshotCompression = !compression
+			again, err = restarted.CreateSnapshot(context.Background(), req)
+			if err != nil || !proto.Equal(first, again) {
+				t.Fatalf("restart response changed: first=%v, retry=%v, err=%v", first, again, err)
+			}
+			if _, err := os.Stat(filepath.Dir(source)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("retry mounted source: %v", err)
+			}
+		})
 	}
 }
 
@@ -844,7 +898,7 @@ func TestSnapshotNFSDirectoryPublication(t *testing.T) {
 		}
 		again, err := packSnapshot(src, ".", dst, leaf, snap, "source", !compression, TarLimits{})
 		if err != nil || size != again {
-			t.Fatalf("retry: %d/%d %v", size, again, err)
+			t.Fatalf("retry: metadata %+v/%+v %v", size, again, err)
 		}
 		if _, err := packSnapshot(src, ".", dst, leaf, snap, "other", compression, TarLimits{}); !errors.Is(err, errSnapshotConflict) {
 			t.Fatalf("different identity: %v", err)

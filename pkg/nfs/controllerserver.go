@@ -441,7 +441,7 @@ func (cs *ControllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 	}
 
 	// A completed retry must not depend on the source still being available.
-	snapshotSize, err := existingSnapshot(ctx, snapMount, snapVol.subDir, snapshot, req.GetSourceVolumeId(), cs.Driver.snapshotTarLimits())
+	metadata, err := existingSnapshot(ctx, snapMount, snapVol.subDir, snapshot, req.GetSourceVolumeId(), cs.Driver.snapshotTarLimits())
 	if errors.Is(err, os.ErrNotExist) {
 		if err = cs.internalMount(ctx, srcVol, req.GetParameters(), volCap); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to mount src nfs server: %v", err)
@@ -463,7 +463,7 @@ func (cs *ControllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 		if srcSubDir == "" {
 			srcSubDir = "."
 		}
-		snapshotSize, err = packSnapshotContext(ctx, srcMount, srcSubDir, snapMount, snapVol.subDir,
+		metadata, err = packSnapshotContext(ctx, srcMount, srcSubDir, snapMount, snapVol.subDir,
 			snapshot, req.GetSourceVolumeId(), cs.Driver.enableSnapshotCompression, cs.Driver.snapshotTarLimits())
 	}
 	if err != nil {
@@ -482,8 +482,8 @@ func (cs *ControllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 		Snapshot: &csi.Snapshot{
 			SnapshotId:     snapshot.id,
 			SourceVolumeId: srcVol.id,
-			SizeBytes:      snapshotSize,
-			CreationTime:   timestamppb.Now(),
+			SizeBytes:      metadata.size,
+			CreationTime:   timestamppb.New(metadata.creationTime),
 			ReadyToUse:     true,
 		},
 	}, nil

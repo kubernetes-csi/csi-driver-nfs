@@ -24,14 +24,14 @@ func packArchive(_, _ string, _ bool, _ TarLimits) error {
 	return errSnapshotUnsupported
 }
 
-func packSnapshot(_, _, _, _ string, _ *nfsSnapshot, _ string, _ bool, _ TarLimits) (int64, error) {
-	return 0, errSnapshotUnsupported
+func packSnapshot(_, _, _, _ string, _ *nfsSnapshot, _ string, _ bool, _ TarLimits) (snapshotMetadata, error) {
+	return snapshotMetadata{}, errSnapshotUnsupported
 }
 
-func existingSnapshot(_ context.Context, _, _ string, _ *nfsSnapshot, _ string, _ TarLimits) (int64, error) {
-	return 0, errSnapshotUnsupported
+func existingSnapshot(_ context.Context, _, _ string, _ *nfsSnapshot, _ string, _ TarLimits) (snapshotMetadata, error) {
+	return snapshotMetadata{}, errSnapshotUnsupported
 }
 
-func packSnapshotContext(_ context.Context, _, _, _, _ string, _ *nfsSnapshot, _ string, _ bool, _ TarLimits) (int64, error) {
-	return 0, errSnapshotUnsupported
+func packSnapshotContext(_ context.Context, _, _, _, _ string, _ *nfsSnapshot, _ string, _ bool, _ TarLimits) (snapshotMetadata, error) {
+	return snapshotMetadata{}, errSnapshotUnsupported
 }
