@@ -19,6 +19,7 @@ limitations under the License.
 package nfs
 
 import (
+	"archive/tar"
 	"fmt"
 	"os"
 
@@ -83,4 +84,13 @@ func openArchiveForRead(path string) (*os.File, error) {
 		return nil, fmt.Errorf("%w: %s (reparse point / symlink)", ErrArchiveInvalidType, path)
 	}
 	return os.NewFile(uintptr(handle), path), nil
+}
+
+// Windows has no numeric file owners to restore.
+func tarRestoreFileOwner(_ *os.File, _ *tar.Header, _ *tarSkippedOwners) error {
+	return nil
+}
+
+func tarRestorePathOwner(_ string, _ *tar.Header, _ *tarSkippedOwners) error {
+	return nil
 }
