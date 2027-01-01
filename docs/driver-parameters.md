@@ -59,7 +59,7 @@ Name | Meaning | Available Value | Mandatory | Default value
 > - `--max-snapshot-file-size` caps the uncompressed size of any single regular file.
 > - `--max-snapshot-files` caps the number of archive entries (files, directories, and symlinks). It does not cap extracted bytes: one entry can still be an arbitrarily large file.
 >
-> Bounding extracted regular-file bytes requires `--max-snapshot-file-size`. `--max-snapshot-files` only limits how many entries are created. If any of these limits is set, the driver uses the Go tar implementation even when `--use-tar-command-in-snapshot=true`.
+> Bounding extracted regular-file bytes requires `--max-snapshot-file-size`. `--max-snapshot-files` only limits how many entries are created. Snapshot creation always uses the Go tar implementation, including when `--use-tar-command-in-snapshot=true`. That option still selects external tar for restore when no limits are configured.
 
 ### Tips
 #### When to set `mountPermissions`
@@ -167,3 +167,15 @@ parameters:
   csi.storage.k8s.io/snapshotter-secret-name: "mount-options"
   csi.storage.k8s.io/snapshotter-secret-namespace: "default"
 ```
+
+### Snapshot creation and retries
+
+Snapshot creation on Linux uses descriptor-relative source traversal and destination operations. It requires accessible `/proc/self/fd`, but not hard links or `RENAME_NOREPLACE`. Source symlinks are archived as links; symlinks in the source-root or destination-directory path are not followed. Other operating systems return an unsupported-operation error for creation. Restore behavior is unchanged.
+
+The driver completes and closes one archive in a private staging directory, then publishes the nonempty snapshot directory with ordinary directory rename. Existing nonempty directories, files and symlinks are not replaced. **Empty destination directories may be replaced**, including their inode, ownership, mode and ACLs. The conventional `.tar` or `.tar.gz` name and archive format remain compatible with restore. No completion marker or hard link is required.
+
+The archive root's PAX metadata records the snapshot and full source volume IDs. Retries require exactly one conventional archive and validate its complete stream and identity, reusing the original compression format even after configuration changes. A different identity, unrelated entry, both archive formats, or incomplete output returns a conflict without overwriting it. Retry validation limits decompressed tar headers and extended PAX/GNU metadata to 1 MiB per entry, independently of file payload limits, to bound hidden metadata chains even in compressed archives. Destination validation precedes source mounting, so ready retries do not require the source to still exist. Legacy archives without full request identity remain restorable but cannot establish a matching create retry and return `AlreadyExists`.
+
+The private outer staging directory must be inaccessible to untrusted export users. Mode 0700 does **not** isolate clients sharing the driver's effective NFS identity (including shared root-squash mappings), or protect against a privileged server. Those actors can modify staged and completed data; identity metadata is not authenticated provenance. Do not modify completed snapshots.
+
+Cleanup never removes a final snapshot on failure. Empty `.csi-snapshot-stage-*` siblings are deliberately retained because their names can be replaced through a writable export parent. An ordinary losing publisher reclaims its own candidate only after an additional acknowledged rename inside its private stage and a matching inode check prove it is still unpublished. Failed or ambiguous publication/cleanup claims can leave a complete staging candidate; later requests do not inspect or delete these siblings. Administrative cleanup must exclude active requests and treat these names as untrusted. Directory fsync durability and automatic crash recovery are not promised. As before, tar creation is not a point-in-time filesystem snapshot: applications must coordinate source writes when consistency is required.

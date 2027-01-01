@@ -18,8 +18,8 @@ package nfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -435,74 +435,55 @@ func (cs *ControllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 			klog.Warningf("failed to unmount snapshot nfs server: %v", err)
 		}
 	}()
-	snapInternalVolPath, err := getInternalVolumePath(cs.Driver.workingMountDir, snapVol)
+	snapMount, err := getInternalMountPath(cs.Driver.workingMountDir, snapVol)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "%v", err)
 	}
-	if err = os.MkdirAll(snapInternalVolPath, 0777); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to make subdirectory: %v", err)
-	}
-	if err := validateSnapshot(snapInternalVolPath, snapshot, cs.Driver.enableSnapshotCompression); err != nil {
-		return nil, err
-	}
 
-	if err = cs.internalMount(ctx, srcVol, req.GetParameters(), volCap); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to mount src nfs server: %v", err)
-	}
-	defer func() {
-		if err = cs.internalUnmount(ctx, srcVol); err != nil {
-			klog.Warningf("failed to unmount src nfs server: %v", err)
+	// A completed retry must not depend on the source still being available.
+	metadata, err := existingSnapshot(ctx, snapMount, snapVol.subDir, snapshot, req.GetSourceVolumeId(), cs.Driver.snapshotTarLimits())
+	if errors.Is(err, os.ErrNotExist) {
+		if err = cs.internalMount(ctx, srcVol, req.GetParameters(), volCap); err != nil {
+			return nil, status.Errorf(codes.Internal, "failed to mount src nfs server: %v", err)
 		}
-	}()
+		defer func() {
+			if err = cs.internalUnmount(ctx, srcVol); err != nil {
+				klog.Warningf("failed to unmount src nfs server: %v", err)
+			}
+		}()
 
-	srcPath, err := getInternalVolumePath(cs.Driver.workingMountDir, srcVol)
+		var srcMount string
+		srcMount, err = getInternalMountPath(cs.Driver.workingMountDir, srcVol)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "%v", err)
+		}
+		// Creation always uses the rooted Go packer. The external tar option is
+		// retained only for restore, whose behavior is unchanged here.
+		srcSubDir := srcVol.subDir
+		if srcSubDir == "" {
+			srcSubDir = "."
+		}
+		metadata, err = packSnapshotContext(ctx, srcMount, srcSubDir, snapMount, snapVol.subDir,
+			snapshot, req.GetSourceVolumeId(), cs.Driver.enableSnapshotCompression, cs.Driver.snapshotTarLimits())
+	}
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "%v", err)
-	}
-	dstPath := filepath.Join(snapInternalVolPath, snapshot.archiveName(cs.Driver.enableSnapshotCompression))
-
-	klog.V(2).Infof("tar %v -> %v", srcPath, dstPath)
-	limits := cs.Driver.snapshotTarLimits()
-	if cs.useTarCommandForSnapshot(limits) {
-		var tarArgs []string
-		if cs.Driver.enableSnapshotCompression {
-			tarArgs = []string{"-C", srcPath, "-czvf", dstPath, "."}
-		} else {
-			tarArgs = []string{"-C", srcPath, "-cvf", dstPath, "."}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, status.FromContextError(err).Err()
 		}
-		if out, err := exec.Command("tar", tarArgs...).CombinedOutput(); err != nil {
-			return nil, status.Errorf(codes.Internal, "failed to create archive for snapshot: %v: %v", err, string(out))
+		if errors.Is(err, errSnapshotUnsupported) {
+			return nil, status.Errorf(codes.Unimplemented, "%v", err)
 		}
-	} else {
-		if err := TarPack(srcPath, dstPath, cs.Driver.enableSnapshotCompression, limits); err != nil {
-			return nil, status.Errorf(codes.Internal, "failed to create archive for snapshot: %v", err)
-		}
-	}
-	// Defense-in-depth: TarPack already enforces MaxArchiveSize on the Go path
-	// via its deferred size check + cleanup, and useTarCommandForSnapshot disables
-	// the external tar CLI whenever any limit is set. Keep this check so that if
-	// either invariant is ever relaxed, limits still gate the CLI path here.
-	if err := checkArchiveSize(dstPath, limits); err != nil {
-		if rmErr := os.Remove(dstPath); rmErr != nil {
-			klog.Warningf("failed to remove oversized snapshot archive %s: %v", dstPath, rmErr)
+		if errors.Is(err, errSnapshotConflict) {
+			return nil, status.Errorf(codes.AlreadyExists, "snapshot conflict: %v", err)
 		}
 		return nil, status.Errorf(codes.Internal, "failed to create archive for snapshot: %v", err)
-	}
-	klog.V(2).Infof("tar %s -> %s complete", srcPath, dstPath)
-
-	var snapshotSize int64
-	fi, err := os.Stat(dstPath)
-	if err != nil {
-		klog.Warningf("failed to determine snapshot size: %v", err)
-	} else {
-		snapshotSize = fi.Size()
 	}
 	return &csi.CreateSnapshotResponse{
 		Snapshot: &csi.Snapshot{
 			SnapshotId:     snapshot.id,
 			SourceVolumeId: srcVol.id,
-			SizeBytes:      snapshotSize,
-			CreationTime:   timestamppb.Now(),
+			SizeBytes:      metadata.size,
+			CreationTime:   timestamppb.New(metadata.creationTime),
 			ReadyToUse:     true,
 		},
 	}, nil
@@ -622,9 +603,9 @@ func (cs *ControllerServer) internalUnmount(ctx context.Context, vol *nfsVolume)
 	return err
 }
 
-// useTarCommandForSnapshot reports whether the external tar CLI should pack or
-// unpack a snapshot. Size limits are only enforced by the Go tar implementation,
-// so any configured limit disables the CLI path.
+// useTarCommandForSnapshot reports whether the external tar CLI should
+// unpack a snapshot. Creation always uses the rooted Go packer. Size limits
+// are only enforced by the Go implementation, so any limit disables the CLI.
 func (cs *ControllerServer) useTarCommandForSnapshot(limits TarLimits) bool {
 	if !cs.Driver.useTarCommandInSnapshot {
 		return false
@@ -1073,29 +1054,6 @@ func isValidVolumeCapabilities(volCaps []*csi.VolumeCapability) error {
 		}
 	}
 	return nil
-}
-
-// Validate snapshot after internal mount
-func validateSnapshot(snapInternalVolPath string, snap *nfsSnapshot, enableCompression bool) error {
-	expectedArchiveName := snap.archiveName(enableCompression)
-	return filepath.WalkDir(snapInternalVolPath, func(path string, d fs.DirEntry, err error) error {
-		if path == snapInternalVolPath {
-			// skip root
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		// Check if it's either compressed or uncompressed archive
-		compressedName := snap.archiveName(true)
-		uncompressedName := snap.archiveName(false)
-		if d.Name() != compressedName && d.Name() != uncompressedName {
-			// there should be just one archive in the snapshot path and archive name should match
-			return status.Errorf(codes.AlreadyExists, "snapshot with the same name but different source volume ID already exists: found %q, desired %q", d.Name(), expectedArchiveName)
-		}
-		// If archive already exists (either compressed or uncompressed), snapshot was already created
-		return nil
-	})
 }
 
 // Volume for snapshot internal mount/unmount
