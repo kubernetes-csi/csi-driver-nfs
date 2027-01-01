@@ -124,8 +124,10 @@ func produce(
 				t.Fatalf("packing '%s' with TarPack into '%s': %v", srcPath, dstPath, err)
 			}
 		case packing && ops[i] == cli:
-			// packing from CLI
-			if out, err := exec.Command("tar", "-C", srcPath, "-czvf", dstPath, ".").CombinedOutput(); err != nil {
+			cmd := exec.Command("tar", "-C", srcPath, "-czvf", dstPath, ".")
+			// Prevent macOS tar from adding AppleDouble (._*) entries that Go extracts as regular files.
+			cmd.Env = append(cmd.Environ(), "COPYFILE_DISABLE=1")
+			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Log("TAR OUTPUT:", string(out))
 				t.Fatalf("packing '%s' with tar into '%s': %v", srcPath, dstPath, err)
 			}
