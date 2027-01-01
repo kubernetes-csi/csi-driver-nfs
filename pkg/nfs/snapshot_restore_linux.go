@@ -29,7 +29,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -38,8 +37,8 @@ import (
 
 // Roots are driver-controlled mount paths, never resolved tenant subdirectories.
 // Restores merge and atomically replace individual leaves; unrelated entries are
-// retained and an error may leave a partial restore. Pinned directories remain
-// the objects being operated on if another client renames them. This does not
+// retained and an error may leave a partial restore. Reopened directories must
+// match their recorded identities; replacement fails closed. This does not
 // freeze an NFS namespace or protect against a hostile server/same-identity writer.
 func restoreSnapshot(ctx context.Context, srcMount, srcSubdir, dstMount, dstSubdir string, snap *nfsSnapshot, limits TarLimits, options cloneOptions) error {
 	src, err := openCloneRoot(srcMount, srcSubdir, false)
@@ -112,21 +111,84 @@ func openRestoreArchive(parent *os.File, name string, limits TarLimits) (*os.Fil
 }
 
 type restoreDirectory struct {
-	file   *os.File
-	header *tar.Header
+	identity unix.Stat_t
+	header   *tar.Header
+}
+
+// A private hardlink pins each fresh regular inode without retaining an fd.
+// Multiple archive names can refer to the same staged inode (hardlink chains).
+// Reference counts release superseded inodes as soon as no archive name uses them.
+type restoreFile struct {
+	name string
+	refs int
 }
 
 type snapshotRestorer struct {
-	ctx  context.Context
-	proc int
-	dirs map[string]*restoreDirectory
-	// Only fresh regular inodes produced by this archive may be hardlink targets.
-	// Retained descriptors avoid re-resolving a potentially replaced target name.
-	files   map[string]*os.File
-	skipped tarSkippedOwners
+	ctx       context.Context
+	root      *os.File
+	stage     *os.File
+	stageName string
+	dirs      map[string]*restoreDirectory
+	files     map[string]*restoreFile
+	pins      map[string]bool
+	skipped   tarSkippedOwners
 }
 
-func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir string, compression bool, limits TarLimits, options cloneOptions) error {
+// Staging lives on the destination filesystem, has mode 0700 and is never an
+// archive path. Cleanup only unlinks the entries we created via its retained
+// handle; it never recurses through a name in the destination namespace.
+func (r *snapshotRestorer) cleanup() error {
+	var result error
+	for name, active := range r.pins {
+		if !active {
+			continue
+		}
+		if err := r.removePin(name); err != nil {
+			result = errors.Join(result, err)
+		}
+	}
+	if result != nil {
+		return result
+	}
+	var actual, expected unix.Stat_t
+	if err := unix.Fstat(int(r.stage.Fd()), &expected); err != nil {
+		return err
+	}
+	if err := unix.Fstatat(int(r.root.Fd()), r.stageName, &actual, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if !sameCloneDirectory(&actual, &expected) {
+		return fmt.Errorf("restore staging directory changed")
+	}
+	// Only remove an empty directory, never a substituted tree. Same-identity
+	// writers and a hostile server are outside the restore trust boundary.
+	return unix.Unlinkat(int(r.root.Fd()), r.stageName, unix.AT_REMOVEDIR)
+}
+
+func (r *snapshotRestorer) removePin(name string) error {
+	if err := unix.Unlinkat(int(r.stage.Fd()), name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return err
+	}
+	r.pins[name] = false
+	return nil
+}
+
+func (r *snapshotRestorer) setFile(name string, file *restoreFile) error {
+	old := r.files[name]
+	if file != nil {
+		file.refs++
+	}
+	r.files[name] = file
+	if old != nil {
+		old.refs--
+		if old.refs == 0 {
+			return r.removePin(old.name)
+		}
+	}
+	return nil
+}
+
+func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir string, compression bool, limits TarLimits, options cloneOptions) (result error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -149,19 +211,27 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 	if err := root.Chmod(0700); err != nil {
 		return err
 	}
-	r := &snapshotRestorer{ctx: ctx, proc: proc, dirs: map[string]*restoreDirectory{".": {file: root}}, files: make(map[string]*os.File)}
+	stageName := ".csi-restore-stage-" + rand.Text()
+	if err := unix.Mkdirat(int(root.Fd()), stageName, 0700); err != nil {
+		return err
+	}
+	stage, err := openCloneDir(int(root.Fd()), stageName, false)
+	if err != nil {
+		// Do not remove an unverified replacement by pathname.
+		return err
+	}
+	defer stage.Close()
+	r := &snapshotRestorer{ctx: ctx, root: root, stage: stage, stageName: stageName,
+		dirs: map[string]*restoreDirectory{".": {identity: original}}, files: make(map[string]*restoreFile), pins: make(map[string]bool)}
+	cleaned := false
 	defer func() {
-		for name, d := range r.dirs {
-			if name != "." {
-				d.file.Close()
-			}
-		}
-		for _, f := range r.files {
-			if f != nil {
-				f.Close()
-			}
+		if !cleaned {
+			result = errors.Join(result, r.cleanup())
 		}
 	}()
+	if err := stage.Chmod(0700); err != nil {
+		return err
+	}
 	var reader io.Reader = boundedArchiveReader(archive, limits.MaxArchiveSize)
 	if compression {
 		gz, err := gzip.NewReader(reader)
@@ -206,8 +276,13 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 			return fmt.Errorf("restore %s: %w", h.Name, err)
 		}
 	}
-	// Children first, on the same handles used during extraction, not names that
-	// may now designate a different directory. Implicit parents get mode 0755.
+	// Remove private pins before root metadata (including its mtime) is applied.
+	if err := r.cleanup(); err != nil {
+		return err
+	}
+	cleaned = true
+	// Children first, reopening only identity-checked rooted directories.
+	// Implicit parents get mode 0755.
 	names := make([]string, 0, len(r.dirs))
 	for name := range r.dirs {
 		names = append(names, name)
@@ -231,7 +306,16 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 				h.Mode = int64(options.mode)
 			}
 		}
-		if err := r.metadata(d.file, h, false); err != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dir, err := r.directory(name)
+		if err != nil {
+			return err
+		}
+		err = r.metadata(dir, h, false)
+		dir.Close()
+		if err != nil {
 			return err
 		}
 	}
@@ -247,35 +331,64 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 	return nil
 }
 
-// Cache pinned directory handles, including implicit parents, so metadata and
-// subsequent entries never switch to an unrelated replacement directory.
+// Walk from the pinned root using at most two transient directory descriptors,
+// independent of both tree depth and entry count. A caller owns the returned fd.
+// Every previously visited component must still have its recorded identity;
+// missing/replaced directories fail instead of redirecting writes or metadata.
+// This is not a namespace freeze: an opened directory can still be renamed by
+// another client, and device/inode checks do not defend against inode recycling
+// by a same-identity writer or an untrustworthy NFS server.
 func (r *snapshotRestorer) directory(name string) (*os.File, error) {
 	name = filepath.Clean(name)
-	if d := r.dirs[name]; d != nil {
-		return d.file, nil
-	}
-	parent, err := r.directory(filepath.Dir(name))
+	dir, err := openCloneDir(int(r.root.Fd()), ".", false)
 	if err != nil {
 		return nil, err
 	}
-	dir, err := openCloneDirMode(int(parent.Fd()), filepath.Base(name), true, 0700)
-	if err != nil {
-		return nil, err
+	if name == "." {
+		return dir, nil
 	}
-	if err := dir.Chmod(0700); err != nil {
+	path := ""
+	for _, part := range strings.Split(name, string(filepath.Separator)) {
+		path = filepath.Join(path, part)
+		known := r.dirs[path]
+		next, err := openCloneDirMode(int(dir.Fd()), part, known == nil, 0700)
 		dir.Close()
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		var identity unix.Stat_t
+		if err := unix.Fstat(int(next.Fd()), &identity); err != nil {
+			next.Close()
+			return nil, err
+		}
+		if known != nil {
+			if !sameCloneDirectory(&identity, &known.identity) {
+				next.Close()
+				return nil, fmt.Errorf("restore directory %q changed identity", path)
+			}
+		} else {
+			if err := next.Chmod(0700); err != nil {
+				next.Close()
+				return nil, err
+			}
+			r.dirs[path] = &restoreDirectory{identity: identity}
+		}
+		dir = next
 	}
-	r.dirs[name] = &restoreDirectory{file: dir}
 	return dir, nil
 }
 
 func (r *snapshotRestorer) entry(reader io.Reader, h *tar.Header) error {
 	name := filepath.Clean(h.Name)
+	if name == r.stageName || strings.HasPrefix(name, r.stageName+"/") {
+		return fmt.Errorf("archive entry conflicts with restore staging directory")
+	}
 	if h.Typeflag == tar.TypeDir {
-		if _, err := r.directory(name); err != nil {
+		dir, err := r.directory(name)
+		if err != nil {
 			return err
 		}
+		dir.Close()
 		copy := *h
 		r.dirs[name].header = &copy
 		return nil
@@ -287,44 +400,40 @@ func (r *snapshotRestorer) entry(reader io.Reader, h *tar.Header) error {
 	if err != nil {
 		return err
 	}
+	defer parent.Close()
 	pfd, leaf := int(parent.Fd()), filepath.Base(name)
 	tmp := ".csi-restore-" + rand.Text()
 	defer cleanupCloneTemp(pfd, tmp)
-	var file *os.File
+	var retained *restoreFile
 	switch h.Typeflag {
 	case tar.TypeReg, tar.TypeRegA:
-		fd, err := unix.Openat(pfd, tmp, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+		pin := "file-" + rand.Text()
+		fd, err := unix.Openat(int(r.stage.Fd()), pin, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 		if err != nil {
 			return err
 		}
-		file = os.NewFile(uintptr(fd), tmp)
-		defer func() {
-			if file != nil {
-				file.Close()
-			}
-		}()
+		file := os.NewFile(uintptr(fd), pin)
+		defer file.Close()
+		retained = &restoreFile{name: pin}
+		// Track even unpublished/failed entries so deferred cleanup retries any
+		// failed unlink and reports it instead of silently leaking pinned data.
+		r.pins[pin] = true
 		if _, err := io.CopyN(file, reader, h.Size); err != nil {
 			return err
 		}
-		// Surface delayed write failures before publication. Keep a duplicate
-		// handle for later archive hardlinks, but close the writer as with clone.
+		// Surface delayed write/close failures before publishing the fresh inode.
 		if err := file.Sync(); err != nil {
 			return err
 		}
 		if err := r.metadata(file, h, false); err != nil {
 			return err
 		}
-		retainedFD, err := unix.Dup(int(file.Fd()))
-		if err != nil {
-			return err
-		}
-		unix.CloseOnExec(retainedFD)
-		retained := os.NewFile(uintptr(retainedFD), tmp)
 		if err := file.Close(); err != nil {
-			retained.Close()
 			return err
 		}
-		file = retained
+		if err := unix.Linkat(int(r.stage.Fd()), pin, pfd, tmp, 0); err != nil {
+			return err
+		}
 	case tar.TypeSymlink:
 		if err := unix.Symlinkat(h.Linkname, pfd, tmp); err != nil {
 			return err
@@ -353,22 +462,12 @@ func (r *snapshotRestorer) entry(reader io.Reader, h *tar.Header) error {
 		if target == nil {
 			return fmt.Errorf("hardlink target %q must be an earlier regular archive entry", h.Linkname)
 		}
-		// procfs provides a link to the pinned inode without CAP_DAC_READ_SEARCH,
-		// unlike linkat(AT_EMPTY_PATH), and never follows an archive pathname.
-		if err := unix.Linkat(r.proc, strconv.Itoa(int(target.Fd())), pfd, tmp, unix.AT_SYMLINK_FOLLOW); err != nil {
+		// The source name is private driver-owned staging, never a destination
+		// or archive-controlled pathname. No fd per target or chain is needed.
+		if err := unix.Linkat(int(r.stage.Fd()), target.name, pfd, tmp, 0); err != nil {
 			return err
 		}
-		fd, err := unix.Dup(int(target.Fd()))
-		if err != nil {
-			return err
-		}
-		unix.CloseOnExec(fd)
-		file = os.NewFile(uintptr(fd), tmp)
-		defer func() {
-			if file != nil {
-				file.Close()
-			}
-		}()
+		retained = target
 	}
 	if err := r.ctx.Err(); err != nil {
 		return err
@@ -376,15 +475,7 @@ func (r *snapshotRestorer) entry(reader io.Reader, h *tar.Header) error {
 	if err := unix.Renameat(pfd, tmp, pfd, leaf); err != nil {
 		return err
 	}
-	if old := r.files[name]; old != nil {
-		old.Close()
-		r.files[name] = nil
-	}
-	if file != nil {
-		r.files[name] = file
-		file = nil
-	}
-	return nil
+	return r.setFile(name, retained)
 }
 
 func (r *snapshotRestorer) metadata(file *os.File, h *tar.Header, symlink bool) error {

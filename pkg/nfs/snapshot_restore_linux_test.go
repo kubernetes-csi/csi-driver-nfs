@@ -26,11 +26,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"golang.org/x/sys/unix"
 )
 
 func restoreTestArchive(t *testing.T, path string, compression bool, headers ...*tar.Header) {
@@ -195,9 +198,9 @@ func TestRestoreHardlinkRequiresArchiveTarget(t *testing.T) {
 	restoreTestRead(t, filepath.Join(dst, "old"), "keep")
 }
 
-// Force a directory rename between entries. Metadata and writes remain on the
-// pinned original directory and do not follow its replacement symlink.
-func TestRestorePinnedDirectoryAfterRename(t *testing.T) {
+// Force a directory rename between entries. Reopening fails closed rather than
+// following the replacement or claiming continuity on the renamed original.
+func TestRestoreRejectsDirectoryAfterRename(t *testing.T) {
 	root := t.TempDir()
 	dst := filepath.Join(root, "dst")
 	outside := filepath.Join(root, "neighbor")
@@ -212,10 +215,12 @@ func TestRestorePinnedDirectoryAfterRename(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if err := restoreArchiveToRoot(ctx, f, root, "dst", false, TarLimits{}, cloneOptions{uid: unsetOwner, gid: unsetOwner}); err != nil {
-		t.Fatal(err)
+	if err := restoreArchiveToRoot(ctx, f, root, "dst", false, TarLimits{}, cloneOptions{uid: unsetOwner, gid: unsetOwner}); err == nil {
+		t.Fatal("expected changed directory rejection")
 	}
-	restoreTestRead(t, filepath.Join(dst, "moved", "file"), "restored")
+	if _, err := os.Stat(filepath.Join(dst, "moved", "file")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("unexpected continued write after rename")
+	}
 	if _, err := os.Stat(filepath.Join(outside, "file")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("replacement directory used")
 	}
@@ -343,5 +348,319 @@ func TestRestoreDuplicateEntries(t *testing.T) {
 	newFile, _ := os.Stat(filepath.Join(dst, "file"))
 	if os.SameFile(old, newFile) {
 		t.Fatal("duplicate regular entry rewrote earlier hardlink")
+	}
+}
+
+// Run with a low limit in a child process so parallel tests cannot observe the
+// process-wide rlimit. Both data and directory counts exceed the fd allowance.
+func TestRestoreBoundedDescriptors(t *testing.T) {
+	if os.Getenv("CSI_RESTORE_LOW_FD_CHILD") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestRestoreBoundedDescriptors$", "-test.v")
+		cmd.Env = append(os.Environ(), "CSI_RESTORE_LOW_FD_CHILD=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("low fd subprocess: %v\n%s", err, out)
+		}
+		t.Log(string(out))
+		return
+	}
+	var limit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if limit.Max < 256 {
+		t.Fatalf("need hard fd limit >=256, got %d", limit.Max)
+	}
+	limit.Cur = 256
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	fdCount := func() int {
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	for _, compressed := range []bool{false, true} {
+		t.Run(fmt.Sprint(compressed), func(t *testing.T) {
+			root := t.TempDir()
+			archive := filepath.Join(root, "archive")
+			stamp := time.Unix(1700000000, 0)
+			headers := []*tar.Header{{Name: ".", Typeflag: tar.TypeDir, Mode: 0750, ModTime: stamp}}
+			for i := 0; i < 512; i++ {
+				headers = append(headers,
+					&tar.Header{Name: fmt.Sprintf("file-%04d", i), Mode: 0640, Typeflag: tar.TypeReg, Size: 8, ModTime: stamp},
+					&tar.Header{Name: fmt.Sprintf("tree/dir-%04d", i), Mode: 0751, Typeflag: tar.TypeDir, ModTime: stamp},
+					&tar.Header{Name: fmt.Sprintf("tree/dir-%04d/child", i), Mode: 0700, Typeflag: tar.TypeDir, ModTime: stamp})
+			}
+			// A long chain refers to one inode, not one open descriptor per alias.
+			previous := "file-0000"
+			for i := 0; i < 512; i++ {
+				name := fmt.Sprintf("tree/dir-%04d/child/link", i)
+				headers = append(headers, &tar.Header{Name: name, Typeflag: tar.TypeLink, Linkname: previous})
+				previous = name
+			}
+			// Duplicate content must not alter the old inode retained by the chain.
+			headers = append(headers, &tar.Header{Name: "file-0000", Typeflag: tar.TypeReg, Mode: 0600, Size: 4})
+			restoreTestArchive(t, archive, compressed, headers...)
+			before := fdCount()
+			dst := filepath.Join(root, "dst")
+			for retry := 0; retry < 2; retry++ {
+				if err := TarUnpack(archive, dst, compressed, TarLimits{}); err != nil {
+					t.Fatal(err)
+				}
+				if after := fdCount(); after != before {
+					t.Fatalf("fd leak: before=%d after=%d", before, after)
+				}
+				restoreTestNoTemps(t, dst)
+			}
+			restoreTestRead(t, filepath.Join(dst, "file-0000"), "rest")
+			first, err := os.Stat(filepath.Join(dst, "tree/dir-0000/child/link"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 512; i++ {
+				link := filepath.Join(dst, fmt.Sprintf("tree/dir-%04d/child/link", i))
+				restoreTestRead(t, link, "restored")
+				info, err := os.Stat(link)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !os.SameFile(first, info) || info.Mode().Perm() != 0640 || !info.ModTime().Equal(stamp) {
+					t.Fatalf("hardlink metadata/identity: %s", link)
+				}
+				dir, err := os.Stat(filepath.Join(dst, fmt.Sprintf("tree/dir-%04d", i)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if dir.Mode().Perm() != 0751 || !dir.ModTime().Equal(stamp) {
+					t.Fatal("directory metadata changed")
+				}
+			}
+			info, err := os.Stat(dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0750 || !info.ModTime().Equal(stamp) {
+				t.Fatal("root metadata changed by staging cleanup")
+			}
+		})
+	}
+}
+
+func restoreTestNoTemps(t *testing.T, root string) {
+	t.Helper()
+	if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(entry.Name(), ".csi-restore-") {
+			t.Errorf("leftover temporary entry: %s", path)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Cancellation occurs with populated staging, not only before extraction.
+func TestRestoreCleansStagingOnError(t *testing.T) {
+	for _, kind := range []string{"cancel", "bad-link", "size-limit", "truncated"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			archive := filepath.Join(root, "archive")
+			headers := []*tar.Header{{Name: "data", Typeflag: tar.TypeReg, Mode: 0600, Size: 8}}
+			if kind == "bad-link" {
+				headers = append(headers, &tar.Header{Name: "link", Typeflag: tar.TypeLink, Linkname: "missing"})
+			} else {
+				headers = append(headers, &tar.Header{Name: "second", Typeflag: tar.TypeReg, Mode: 0600, Size: 8})
+			}
+			restoreTestArchive(t, archive, false, headers...)
+			if kind == "truncated" {
+				if err := os.Truncate(archive, 1538); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dst := filepath.Join(root, "dst")
+			var ctx context.Context = context.Background()
+			if kind == "cancel" {
+				ctx = &restoreCancelContext{Context: ctx, path: filepath.Join(dst, "data")}
+			}
+			var limits TarLimits
+			if kind == "size-limit" {
+				limits.MaxFiles = 1
+			}
+			f, err := os.Open(archive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			err = restoreArchiveToRoot(ctx, f, root, "dst", false, limits, cloneOptions{uid: unsetOwner, gid: unsetOwner})
+			if err == nil {
+				t.Fatal("expected restore failure")
+			}
+			if kind == "cancel" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("unexpected cancellation: %v", err)
+			}
+			restoreTestRead(t, filepath.Join(dst, "data"), "restored")
+			restoreTestNoTemps(t, dst)
+		})
+	}
+}
+
+type restoreCancelContext struct {
+	context.Context
+	path string
+}
+
+func (c *restoreCancelContext) Err() error {
+	if _, err := os.Stat(c.path); err == nil {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestRestoreRejectsDirectoryIdentityReplacement(t *testing.T) {
+	root := t.TempDir()
+	f, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r := &snapshotRestorer{root: f, dirs: make(map[string]*restoreDirectory)}
+	dir, err := r.directory("a/b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir.Close()
+	if err := os.Rename(filepath.Join(root, "a"), filepath.Join(root, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "a/b"), 0751); err != nil {
+		t.Fatal(err)
+	}
+	if dir, err := r.directory("a/b"); err == nil {
+		dir.Close()
+		t.Fatal("replacement directory accepted")
+	}
+	info, err := os.Stat(filepath.Join(root, "a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0751 {
+		t.Fatal("replacement permissions modified")
+	}
+}
+
+func TestRestoreStagedPinsAndDuplicateNames(t *testing.T) {
+	root := t.TempDir()
+	dst := filepath.Join(root, "dst")
+	if err := os.Mkdir(dst, 0700); err != nil {
+		t.Fatal(err)
+	}
+	rootFD, err := os.Open(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootFD.Close()
+	stageName := ".csi-restore-stage-test"
+	if err := unix.Mkdirat(int(rootFD.Fd()), stageName, 0700); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := openCloneDir(int(rootFD.Fd()), stageName, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Close()
+	r := &snapshotRestorer{ctx: context.Background(), root: rootFD, stage: stage, stageName: stageName,
+		dirs: make(map[string]*restoreDirectory), files: make(map[string]*restoreFile), pins: make(map[string]bool)}
+	entry := func(h *tar.Header, data string) {
+		t.Helper()
+		h.Uid, h.Gid = os.Getuid(), os.Getgid()
+		if err := r.entry(strings.NewReader(data), h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entry(&tar.Header{Name: "file", Typeflag: tar.TypeReg, Mode: 0600, Size: 3}, "old")
+	// Replacing the published name cannot redirect a subsequent archive link.
+	if err := os.Rename(filepath.Join(dst, "file"), filepath.Join(dst, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "file"), []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	entry(&tar.Header{Name: "alias", Typeflag: tar.TypeLink, Linkname: "file"}, "")
+	restoreTestRead(t, filepath.Join(dst, "alias"), "old")
+	entry(&tar.Header{Name: "file", Typeflag: tar.TypeReg, Mode: 0600, Size: 3}, "new")
+	// Self-link replacement must not prematurely unlink its sole private pin.
+	entry(&tar.Header{Name: "file", Typeflag: tar.TypeLink, Linkname: "file"}, "")
+	entry(&tar.Header{Name: "chain", Typeflag: tar.TypeLink, Linkname: "alias"}, "")
+	entry(&tar.Header{Name: "alias", Typeflag: tar.TypeSymlink, Linkname: "file"}, "")
+	entry(&tar.Header{Name: "chain", Typeflag: tar.TypeSymlink, Linkname: "file"}, "")
+	activePins := 0
+	for _, active := range r.pins {
+		if active {
+			activePins++
+		}
+	}
+	if activePins != 1 {
+		t.Fatalf("superseded inode retained: %d pins", activePins)
+	}
+	restoreTestRead(t, filepath.Join(dst, "file"), "new")
+	if err := r.entry(strings.NewReader(""), &tar.Header{Name: "bad", Typeflag: tar.TypeLink, Linkname: "alias"}); err == nil {
+		t.Fatal("symlink archive target accepted")
+	}
+	if err := r.entry(strings.NewReader(""), &tar.Header{Name: stageName + "/payload", Typeflag: tar.TypeReg}); err == nil {
+		t.Fatal("archive allowed into private stage")
+	}
+	if err := r.cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	restoreTestNoTemps(t, dst)
+}
+
+func TestRestoreCleanupDoesNotFollowStageReplacement(t *testing.T) {
+	root := t.TempDir()
+	rootFD, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootFD.Close()
+	stageName := ".csi-restore-stage-test"
+	stagePath := filepath.Join(root, stageName)
+	if err := os.Mkdir(stagePath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := os.Open(stagePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Close()
+	if err := os.WriteFile(filepath.Join(stagePath, "pin"), []byte("staged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := &snapshotRestorer{root: rootFD, stage: stage, stageName: stageName, pins: map[string]bool{"pin": true}}
+	moved := filepath.Join(root, "moved")
+	if err := os.Rename(stagePath, moved); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "pin"), []byte("unchanged"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, stagePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.cleanup(); err == nil {
+		t.Fatal("expected staging identity mismatch")
+	}
+	restoreTestRead(t, filepath.Join(outside, "pin"), "unchanged")
+	entries, err := os.ReadDir(moved)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("original staging data not cleaned: %v, %v", entries, err)
+	}
+	if _, err := os.Readlink(stagePath); err != nil {
+		t.Fatal("replacement unexpectedly removed")
 	}
 }
