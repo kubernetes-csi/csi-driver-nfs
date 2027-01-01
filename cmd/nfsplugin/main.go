@@ -34,7 +34,7 @@ var (
 	defaultOnDeletePolicy        = flag.String("default-ondelete-policy", "", "default policy for deleting subdirectory when deleting a volume")
 	volStatsCacheExpireInMinutes = flag.Int("vol-stats-cache-expire-in-minutes", 10, "The cache expire time in minutes for volume stats cache")
 	removeArchivedVolumePath     = flag.Bool("remove-archived-volume-path", false, "remove archived volume path in DeleteVolume")
-	useTarCommandInSnapshot      = flag.Bool("use-tar-command-in-snapshot", false, "use tar command to pack and unpack snapshot data")
+	useTarCommandInSnapshot      = flag.Bool("use-tar-command-in-snapshot", false, "deprecated compatibility option; snapshots always use the rooted Go implementation")
 	enableSnapshotCompression    = flag.Bool("enable-snapshot-compression", true, "enable compression when creating volume snapshots")
 	maxSnapshotArchiveSize       = flag.Int64("max-snapshot-archive-size", 0, "maximum snapshot archive file size in bytes (0 = unlimited)")
 	maxSnapshotFileSize          = flag.Int64("max-snapshot-file-size", 0, "maximum uncompressed size in bytes of any file in a snapshot archive (0 = unlimited)")

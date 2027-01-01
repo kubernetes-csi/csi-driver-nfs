@@ -41,7 +41,7 @@ func TestTarUnpackRejectsSymlinkArchiveWindows(t *testing.T) {
 		t.Skipf("cannot create symlink (requires developer mode or elevated privileges): %v", err)
 	}
 
-	err := TarUnpack(archive, t.TempDir(), false, TarLimits{MaxArchiveSize: 1 << 20})
+	err := checkArchiveSize(archive, TarLimits{MaxArchiveSize: 1 << 20})
 	if err == nil {
 		t.Fatal("expected error opening symlinked archive, got nil")
 	}
@@ -60,11 +60,17 @@ func TestTarUnpackRejectsDirectoryArchiveWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := TarUnpack(archive, t.TempDir(), false, TarLimits{MaxArchiveSize: 1 << 20})
+	err := checkArchiveSize(archive, TarLimits{MaxArchiveSize: 1 << 20})
 	if err == nil {
 		t.Fatal("expected error unpacking directory as archive, got nil")
 	}
 	if !errors.Is(err, ErrArchiveInvalidType) {
 		t.Fatalf("expected ErrArchiveInvalidType for directory archive, got: %v", err)
+	}
+}
+
+func TestSnapshotRestoreUnsupportedWindows(t *testing.T) {
+	if err := TarUnpack("archive", t.TempDir(), false, TarLimits{}); !errors.Is(err, errRestoreUnsupported) {
+		t.Fatalf("expected unsupported restore, got %v", err)
 	}
 }

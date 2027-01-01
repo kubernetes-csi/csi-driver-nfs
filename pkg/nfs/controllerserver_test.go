@@ -1673,6 +1673,7 @@ func TestCreateSnapshotWithDifferentShareInSnapshotClass(t *testing.T) {
 }
 
 func TestCopyVolumeFromUncompressedSnapshot(t *testing.T) {
+	requireSnapshotRestore(t)
 	// Create an uncompressed snapshot archive and test restoration
 	srcPath := "/tmp/uncompressed-snapshot-test/uncompressed-snapshot-test"
 	if err := os.MkdirAll(srcPath, 0777); err != nil {
@@ -1751,11 +1752,9 @@ func TestCopyVolumeFromUncompressedSnapshot(t *testing.T) {
 	}
 }
 
-// The owner is applied after the restore, so the volume must still be mounted.
+// Restore applies ownership through the destination handle before unmounting.
 func TestCreateVolumeFromSnapshotWithOwner(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uid/gid chown is not supported on Windows")
-	}
+	requireSnapshotRestore(t)
 	workDir := t.TempDir()
 	mounter := &mount.FakeMounter{}
 	driver := NewDriver(&DriverOptions{WorkingMountDir: workDir, MountPermissions: 0777})
@@ -1774,18 +1773,22 @@ func TestCreateVolumeFromSnapshotWithOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	origFileOwner, origChownPath := fileOwnerFn, chownPathFn
-	defer func() { fileOwnerFn, chownPathFn = origFileOwner, origChownPath }()
-	fileOwnerFn = func(string) (int, int, error) { return 0, 0, nil }
-	chowned := false
-	chownPathFn = func(path string, uid, gid int) error {
-		chowned = true
-		if want := filepath.Join(workDir, testCSIVolume, testCSIVolume); path != want || uid != 777 || gid != 778 {
-			t.Errorf("chown %s to %d:%d, want %s to 777:778", path, uid, gid, want)
+	uid, gid := os.Getuid(), os.Getgid()
+	dstMount := filepath.Join(workDir, testCSIVolume)
+	dstPath := filepath.Join(dstMount, testCSIVolume)
+	checkedOwner := false
+	mounter.UnmountFunc = func(path string) error {
+		if path != dstMount {
+			return nil
 		}
-		notMounted, err := mounter.IsLikelyNotMountPoint(filepath.Join(workDir, testCSIVolume))
-		if err != nil || notMounted {
-			t.Errorf("volume is not mounted when its owner is set (err: %v)", err)
+		checkedOwner = true
+		gotUID, gotGID, err := fileOwner(dstPath)
+		if err != nil || gotUID != uid || gotGID != gid {
+			t.Errorf("owner before unmount = %d:%d (err: %v), want %d:%d", gotUID, gotGID, err, uid, gid)
+		}
+		content, err := os.ReadFile(filepath.Join(dstPath, "file"))
+		if err != nil || string(content) != "data" {
+			t.Errorf("restored content before unmount = %q (err: %v)", content, err)
 		}
 		return nil
 	}
@@ -1796,7 +1799,7 @@ func TestCreateVolumeFromSnapshotWithOwner(t *testing.T) {
 			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
 			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
 		}},
-		Parameters: map[string]string{paramServer: testServer, paramShare: testBaseDir, paramUID: "777", paramGID: "778"},
+		Parameters: map[string]string{paramServer: testServer, paramShare: testBaseDir, paramUID: fmt.Sprint(uid), paramGID: fmt.Sprint(gid)},
 		VolumeContentSource: &csi.VolumeContentSource{
 			Type: &csi.VolumeContentSource_Snapshot{
 				Snapshot: &csi.VolumeContentSource_SnapshotSource{
@@ -1808,8 +1811,22 @@ func TestCreateVolumeFromSnapshotWithOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !chowned {
-		t.Error("the owner was not set")
+	if !checkedOwner {
+		t.Error("destination ownership was not checked before unmount")
+	}
+	mounts, unmounts := 0, 0
+	for _, action := range mounter.GetLog() {
+		if action.Target == dstMount {
+			switch action.Action {
+			case mount.FakeActionMount:
+				mounts++
+			case mount.FakeActionUnmount:
+				unmounts++
+			}
+		}
+	}
+	if mounts != 1 || unmounts != 1 {
+		t.Errorf("destination mount/unmount count = %d/%d, want 1/1", mounts, unmounts)
 	}
 	if len(mounter.MountPoints) != 0 {
 		t.Errorf("volumes are still mounted after CreateVolume: %v", mounter.MountPoints)
@@ -1901,9 +1918,9 @@ func TestUseTarCommandForSnapshot(t *testing.T) {
 			want: false,
 		},
 		{
-			name:                    "cli enabled, no limits -> true",
+			name:                    "cli enabled, no limits -> false",
 			useTarCommandInSnapshot: true,
-			want:                    true,
+			want:                    false,
 		},
 		{
 			name:                    "cli enabled, archive size limit -> false (limits force Go tar)",

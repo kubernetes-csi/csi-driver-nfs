@@ -59,7 +59,11 @@ Name | Meaning | Available Value | Mandatory | Default value
 > - `--max-snapshot-file-size` caps the uncompressed size of any single regular file.
 > - `--max-snapshot-files` caps the number of archive entries (files, directories, and symlinks). It does not cap extracted bytes: one entry can still be an arbitrarily large file.
 >
-> Bounding extracted regular-file bytes requires `--max-snapshot-file-size`. `--max-snapshot-files` only limits how many entries are created. Snapshot creation always uses the Go tar implementation, including when `--use-tar-command-in-snapshot=true`. That option still selects external tar for restore when no limits are configured.
+> Bounding extracted regular-file bytes requires `--max-snapshot-file-size`. `--max-snapshot-files` only limits how many entries are created. Snapshot creation and restore always use the rooted Go tar implementation on Linux, including when `--use-tar-command-in-snapshot=true`; this deprecated flag is accepted but no longer selects external tar.
+>
+> Restore merges into existing directories, retains unrelated entries, and replaces file/symlink leaves rather than modifying existing file inodes. Destination and archive ancestor symlinks are rejected. Archive hardlinks must refer to an earlier regular entry in the same archive; forward links and links to preexisting destination files are rejected. Non-Linux snapshot restore is unsupported. Restore requires `/proc/self/fd` on procfs and retains directory/regular-file handles for the duration of extraction; very large entry counts can exhaust process file-descriptor limits. Symlink timestamps are omitted on kernels lacking the required handle-based timestamp operation.
+>
+> Restores are not transactions: errors may leave partial output and a restricted destination mode. Concurrent clients can still modify or rename pinned objects; no point-in-time namespace or hostile-server guarantee is provided.
 
 ### Tips
 #### When to set `mountPermissions`
