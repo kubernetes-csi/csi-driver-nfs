@@ -60,10 +60,6 @@ func hasTraversalComponent(name string) bool {
 	return false
 }
 
-func (l TarLimits) hasLimits() bool {
-	return l.MaxArchiveSize > 0 || l.MaxFileSize > 0 || l.MaxFiles > 0
-}
-
 var (
 	// ErrArchiveTooLarge is returned when a snapshot archive exceeds MaxArchiveSize.
 	ErrArchiveTooLarge = errors.New("snapshot archive exceeds max size")
@@ -170,20 +166,6 @@ func boundedArchiveReader(r io.Reader, maxArchiveSize int64) io.Reader {
 	return io.LimitReader(r, maxArchiveSize)
 }
 
-func checkArchiveSize(path string, limits TarLimits) error {
-	if limits.MaxArchiveSize <= 0 {
-		return nil
-	}
-	f, err := openArchiveForRead(path)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = f.Close()
-	}()
-	return checkArchiveFile(f, path, limits)
-}
-
 func checkArchiveFile(f *os.File, path string, limits TarLimits) error {
 	fi, err := f.Stat()
 	if err != nil {
@@ -202,19 +184,6 @@ func checkArchiveFile(f *os.File, path string, limits TarLimits) error {
 	}
 	if limits.MaxArchiveSize > 0 && fi.Size() > limits.MaxArchiveSize {
 		return fmt.Errorf("%w: %s is %d bytes, max %d", ErrArchiveTooLarge, path, fi.Size(), limits.MaxArchiveSize)
-	}
-	return nil
-}
-
-// openArchiveForRead opens path for reading with defenses against
-// attacker-controlled path replacement. Implementation is platform-specific
-// (see tar_unix.go / tar_windows.go). Callers still validate mode/size via
-// checkArchiveFile before trusting the returned descriptor.
-
-func closeAndWrapErr(closer io.Closer, errFormat string, a ...any) error {
-	if err := closer.Close(); err != nil {
-		a = append(a, err)
-		return fmt.Errorf(errFormat, a...)
 	}
 	return nil
 }

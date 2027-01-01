@@ -74,3 +74,18 @@ func TestSnapshotRestoreUnsupportedWindows(t *testing.T) {
 		t.Fatalf("expected unsupported restore, got %v", err)
 	}
 }
+
+// checkArchiveSize is only needed by the Windows archive-open regression tests.
+func checkArchiveSize(path string, limits TarLimits) error {
+	if limits.MaxArchiveSize <= 0 {
+		return nil
+	}
+	f, err := openArchiveForRead(path)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	return checkArchiveFile(f, path, limits)
+}

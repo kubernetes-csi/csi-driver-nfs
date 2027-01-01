@@ -295,8 +295,8 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 			h = &tar.Header{Mode: 0755, Uid: os.Geteuid(), Gid: os.Getegid()}
 		}
 		if name == "." {
-			copy := *h
-			h = &copy
+			headerCopy := *h
+			h = &headerCopy
 			if d.header == nil {
 				h.Mode = int64(original.Mode & 07777)
 				h.Uid = int(original.Uid)
@@ -389,8 +389,8 @@ func (r *snapshotRestorer) entry(reader io.Reader, h *tar.Header) error {
 			return err
 		}
 		dir.Close()
-		copy := *h
-		r.dirs[name].header = &copy
+		headerCopy := *h
+		r.dirs[name].header = &headerCopy
 		return nil
 	}
 	if name == "." {

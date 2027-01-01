@@ -1129,7 +1129,8 @@ func TestCopyVolume(t *testing.T) {
 			cleanup: func() error { return os.RemoveAll("/tmp/src-pv-name") },
 		},
 		{
-			desc: "copy volume from valid snapshot",
+			desc:      "copy volume from valid snapshot",
+			expectErr: runtime.GOOS != "linux",
 			req: &csi.CreateVolumeRequest{
 				Name: "snapshot-name",
 				VolumeContentSource: &csi.VolumeContentSource{
@@ -1285,6 +1286,11 @@ func TestCopyVolume(t *testing.T) {
 			err := cs.copyVolume(context.TODO(), test.req, test.dstVol)
 			if (err == nil) == test.expectErr {
 				t.Errorf(`[test: %s] Error expectation mismatch, expected error: "%v", received: %q`, test.desc, test.expectErr, err)
+			}
+			if test.desc == "copy volume from valid snapshot" && runtime.GOOS != "linux" {
+				if err == nil || !strings.Contains(err.Error(), "confined snapshot restore is supported only on Linux") {
+					t.Errorf("expected unsupported restore error, got: %v", err)
+				}
 			}
 			if test.cleanup != nil {
 				if err := test.cleanup(); err != nil {
@@ -1834,6 +1840,7 @@ func TestCreateVolumeFromSnapshotWithOwner(t *testing.T) {
 }
 
 func TestCopyFromSnapshotEnforcesFileSizeLimit(t *testing.T) {
+	requireSnapshotRestore(t)
 	srcPath := "/tmp/snapshot-limit-test/snapshot-limit-test"
 	if err := os.MkdirAll(srcPath, 0777); err != nil {
 		t.Fatalf("failed to create snapshot directory: %v", err)

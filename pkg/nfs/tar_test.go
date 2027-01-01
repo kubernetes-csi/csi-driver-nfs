@@ -757,7 +757,7 @@ func TestBoundedArchiveReaderCapsPostValidationGrowth(t *testing.T) {
 	}
 
 	// Negative limit is equivalent to "unbounded" per boundedArchiveReader's
-	// contract (matches how checkArchiveSize treats it). Guard against a
+	// contract (matches how checkArchiveFile treats it). Guard against a
 	// future refactor that starts passing io.LimitReader a negative n.
 	src = bytes.NewReader(bytes.Repeat([]byte{'x'}, 100))
 	r = boundedArchiveReader(src, -1)
