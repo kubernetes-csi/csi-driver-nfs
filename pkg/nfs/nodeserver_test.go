@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
@@ -399,6 +400,79 @@ func TestNodePublishVolumeMountPermissions(t *testing.T) {
 				assert.Equal(t, os.FileMode(0750), info.Mode().Perm())
 				assert.Equal(t, 2, chownCalls)
 			}
+		})
+	}
+}
+
+type mountCheckErrorMounter struct {
+	*mount.FakeMounter
+	notMnt bool
+	err    error
+}
+
+func (m *mountCheckErrorMounter) IsLikelyNotMountPoint(string) (bool, error) {
+	return m.notMnt, m.err
+}
+
+func TestNodePublishVolumeMountPointCheckError(t *testing.T) {
+	target, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const source = "server:/share"
+	for _, tc := range []struct {
+		name       string
+		notMnt     bool
+		checkErr   error
+		lstatErr   error
+		unmountErr error
+		wantErr    string
+		remount    bool
+	}{
+		// Linux mount-utils returns true alongside a statx error.
+		{name: "stale statx", notMnt: true, checkErr: syscall.ESTALE, remount: true},
+		{name: "wrapped stale error", checkErr: &os.PathError{Op: "stat", Path: target, Err: syscall.ESTALE}, remount: true},
+		{name: "unmount fails", notMnt: true, checkErr: syscall.ESTALE, unmountErr: syscall.EBUSY, wantErr: "failed to unmount stale mount"},
+		{name: "other check error", notMnt: true, checkErr: syscall.EIO, wantErr: syscall.EIO.Error()},
+		{name: "stale lstat", lstatErr: syscall.ESTALE, remount: true},
+		{name: "permission denied on lstat", lstatErr: syscall.EACCES},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mounter := &mountCheckErrorMounter{
+				FakeMounter: mount.NewFakeMounter([]mount.MountPoint{{Device: source, Path: target, Type: "nfs"}}),
+				notMnt:      tc.notMnt,
+				err:         tc.checkErr,
+			}
+			mounter.UnmountFunc = func(string) error { return tc.unmountErr }
+			oldLstat := lstatFunc
+			t.Cleanup(func() { lstatFunc = oldLstat })
+			lstatFunc = func(string) (os.FileInfo, error) {
+				if tc.checkErr != nil {
+					t.Fatal("unexpected Lstat after mount point check failed")
+				}
+				return nil, tc.lstatErr
+			}
+			ns := NewNodeServer(NewEmptyDriver(""), mounter)
+			_, err := ns.NodePublishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+				VolumeId:         "vol-stale",
+				TargetPath:       target,
+				VolumeContext:    map[string]string{"server": "server", "share": "/share"},
+				VolumeCapability: &csi.VolumeCapability{AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}}},
+			})
+			if tc.wantErr != "" {
+				assert.Equal(t, codes.Internal, status.Code(err))
+				assert.ErrorContains(t, err, tc.wantErr)
+			} else {
+				assert.NoError(t, err)
+			}
+			if !tc.remount {
+				assert.Empty(t, mounter.GetLog())
+				return
+			}
+			assert.Equal(t, []mount.FakeAction{
+				{Action: mount.FakeActionUnmount, Target: target},
+				{Action: mount.FakeActionMount, Target: target, Source: source, FSType: "nfs"},
+			}, mounter.GetLog())
 		})
 	}
 }
