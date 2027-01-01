@@ -40,15 +40,24 @@ ln -s /proc/mounts "${root}/etc/mtab"
 ln -s /run "${root}/var/run"
 
 record_package() {
-    # update-ca-certificates generates this file, so dpkg does not know which package it comes from
-    if [ "$1" = /etc/ssl/certs/ca-certificates.crt ]; then
-        echo ca-certificates >>"${packages}"
-        return
+    # dpkg does not know these files, because package scripts generate them
+    case $1 in
+    /etc/passwd | /etc/group) owner=base-passwd ;;
+    /etc/nsswitch.conf) owner=libc-bin ;;
+    /etc/nfs.conf) owner=nfs-common ;;
+    /etc/ssl/certs/ca-certificates.crt) owner=ca-certificates ;;
+    *)
+        # dpkg may know a file by its /usr path or by the path without /usr
+        owner=$(dpkg-query -S "$1" 2>/dev/null || dpkg-query -S "${1#/usr}" 2>/dev/null || dpkg-query -S "/usr$1" 2>/dev/null || true)
+        # skip lines like "diversion by dash from: /bin/sh"
+        owner=$(echo "${owner}" | grep -v '^diversion ' | head -n 1 | cut -d: -f1)
+        ;;
+    esac
+    if [ -z "${owner}" ]; then
+        echo "no package found for $1" >&2
+        exit 1
     fi
-    # dpkg may know a file by its /usr path or by the path without /usr
-    owner=$(dpkg-query -S "$1" 2>/dev/null || dpkg-query -S "${1#/usr}" 2>/dev/null || dpkg-query -S "/usr$1" 2>/dev/null || true)
-    # skip lines like "diversion by dash from: /bin/sh"
-    echo "${owner}" | grep -v '^diversion ' | head -n 1 | cut -d: -f1 | grep . >>"${packages}" || true
+    echo "${owner}" >>"${packages}"
 }
 
 copy_file() {
