@@ -159,7 +159,7 @@ The following table lists the configurable parameters of the latest NFS CSI Driv
 | `nodeDriverRegistrar.livenessProbe.timeoutSeconds`      | node-driver-registrar liveness probe timeoutSeconds                             | `10`       |
 | `nodeDriverRegistrar.livenessProbe.periodSeconds`       | node-driver-registrar liveness probe periodSeconds                       | `20`        |
 | `nodeDriverRegistrar.livenessProbe.failureThreshold`    | node-driver-registrar liveness probe failureThreshold | `2`        |
-| `sidecarSecurityContext` | securityContext of the sidecars in the controller and node pods. If `runAsGroup` is set, the driver gives its CSI socket to that group so that the sidecars can run as non-root | `{}` |
+| `sidecarSecurityContext` | securityContext of the sidecars in the controller and node pods. If `runAsGroup` is set, the driver gives its CSI socket to that group so that the sidecars can run as non-root. The sidecars mount the socket directory read-only. The node registrar writes its own socket in a separate directory | `{}` |
 | `node.name`                                           | driver node daemonset name                            | `csi-nfs-node`
 | `node.dnsPolicy`                                      | dnsPolicy of driver node daemonset, available values: `Default`, `ClusterFirstWithHostNet`, `ClusterFirst`          |`ClusterFirstWithHostNet`
 | `node.shareProcessNamespace` | share the pod process namespace so the sandbox reaps orphaned mount helpers; see [security and opt-out notes](#reaping-orphaned-mount-helpers) | `true` |

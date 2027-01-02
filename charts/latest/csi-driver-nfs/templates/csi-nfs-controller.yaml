@@ -80,8 +80,7 @@ spec:
               value: /csi/csi.sock
           imagePullPolicy: {{ .Values.image.csiProvisioner.pullPolicy }}
           volumeMounts:
-            - mountPath: /csi
-              name: socket-dir
+            {{- include "nfs.sidecarSocketMount" . | nindent 12 }}
           resources: {{- toYaml .Values.controller.resources.csiProvisioner | nindent 12 }}
           securityContext: {{- include "nfs.sidecarSecurityContext" (dict "root" . "defaults" (dict "readOnlyRootFilesystem" true)) | nindent 12 }}
         - name: csi-resizer
@@ -102,8 +101,7 @@ spec:
               value: /csi/csi.sock
           imagePullPolicy: {{ .Values.image.csiResizer.pullPolicy }}
           volumeMounts:
-            - name: socket-dir
-              mountPath: /csi
+            {{- include "nfs.sidecarSocketMount" . | nindent 12 }}
           resources: {{- toYaml .Values.controller.resources.csiResizer | nindent 12 }}
           securityContext: {{- include "nfs.sidecarSecurityContext" (dict "root" . "defaults" dict) | nindent 12 }}
 {{- if .Values.controller.enableSnapshotter }}
@@ -126,8 +124,7 @@ spec:
           imagePullPolicy: {{ .Values.image.csiSnapshotter.pullPolicy }}
           resources: {{- toYaml .Values.controller.resources.csiSnapshotter | nindent 12 }}
           volumeMounts:
-            - name: socket-dir
-              mountPath: /csi
+            {{- include "nfs.sidecarSocketMount" . | nindent 12 }}
           securityContext: {{- include "nfs.sidecarSecurityContext" (dict "root" . "defaults" dict) | nindent 12 }}
 {{- end }}
         - name: liveness-probe
@@ -143,8 +140,7 @@ spec:
             - --v=2
           imagePullPolicy: {{ .Values.image.livenessProbe.pullPolicy }}
           volumeMounts:
-            - name: socket-dir
-              mountPath: /csi
+            {{- include "nfs.sidecarSocketMount" . | nindent 12 }}
           resources: {{- toYaml .Values.controller.resources.livenessProbe | nindent 12 }}
           securityContext: {{- include "nfs.sidecarSecurityContext" (dict "root" . "defaults" (dict "readOnlyRootFilesystem" true)) | nindent 12 }}
         - name: nfs

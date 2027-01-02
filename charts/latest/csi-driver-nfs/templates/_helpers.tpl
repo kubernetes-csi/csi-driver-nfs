@@ -24,3 +24,12 @@ labels:
 {{- $context = mergeOverwrite $context .defaults (deepCopy (.root.Values.sidecarSecurityContext | default dict)) -}}
 {{- toYaml $context -}}
 {{- end -}}
+
+{{/* Only the driver may replace the socket while it sets its group and mode. */}}
+{{- define "nfs.sidecarSocketMount" -}}
+- name: socket-dir
+  mountPath: /csi
+{{- if (.Values.sidecarSecurityContext | default dict).runAsGroup }}
+  readOnly: true
+{{- end }}
+{{- end -}}

@@ -67,6 +67,7 @@ fi
 pip install yq --ignore-installed PyYAML
 
 python3 "${PKG_ROOT}/hack/verify-process-namespace.py"
+python3 "${PKG_ROOT}/hack/verify-sidecar-mounts.py"
 
 # Extract images from csi-nfs-controller.yaml
 expected_csi_provisioner_image="$(cat ${PKG_ROOT}/deploy/csi-nfs-controller.yaml | yq -r .spec.template.spec.containers[0].image | head -n 1)"

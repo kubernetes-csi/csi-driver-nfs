@@ -59,8 +59,7 @@ spec:
             - --v=2
           imagePullPolicy: {{ .Values.image.livenessProbe.pullPolicy }}
           volumeMounts:
-            - name: socket-dir
-              mountPath: /csi
+            {{- include "nfs.sidecarSocketMount" . | nindent 12 }}
           resources: {{- toYaml .Values.node.resources.livenessProbe | nindent 12 }}
           securityContext: {{- include "nfs.sidecarSecurityContext" (dict "root" . "defaults" (dict "readOnlyRootFilesystem" true)) | nindent 12 }}
         - name: node-driver-registrar
@@ -86,8 +85,7 @@ spec:
                   fieldPath: spec.nodeName
           imagePullPolicy: {{ .Values.image.nodeDriverRegistrar.pullPolicy }}
           volumeMounts:
-            - name: socket-dir
-              mountPath: /csi
+            {{- include "nfs.sidecarSocketMount" . | nindent 12 }}
             - name: registration-dir
               mountPath: /registration
 {{- if .Values.nodeDriverRegistrar.livenessProbe.enabled }}
