@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -41,7 +42,7 @@ import (
 // match their recorded identities; replacement fails closed. This does not
 // freeze an NFS namespace or protect against a hostile server/same-identity writer.
 func restoreSnapshot(ctx context.Context, srcMount, srcSubdir, dstMount, dstSubdir string, snap *nfsSnapshot, limits TarLimits, options cloneOptions) error {
-	src, err := openCloneRoot(srcMount, srcSubdir, false)
+	src, err := openCloneRootWalkFlags(srcMount, srcSubdir, false, nil, nil, unix.O_PATH)
 	if err != nil {
 		return err
 	}
@@ -73,7 +74,7 @@ func unpackArchive(srcPath, dstPath string, compression bool, limits TarLimits) 
 	if err != nil {
 		return err
 	}
-	src, err := openCloneRoot("/", restoreRelativePath(filepath.Dir(srcPath)), false)
+	src, err := openCloneRootWalkFlags("/", restoreRelativePath(filepath.Dir(srcPath)), false, nil, nil, unix.O_PATH)
 	if err != nil {
 		return err
 	}
@@ -126,6 +127,7 @@ type restoreFile struct {
 
 type snapshotRestorer struct {
 	ctx       context.Context
+	proc      int
 	root      *os.File
 	stage     *os.File
 	stageName string
@@ -199,20 +201,22 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 	}
 	defer unix.Close(proc)
 	var created bool
-	root, err := openCloneRootWalkCreated(mount, subdir, true, nil, nil, unix.O_RDONLY, &created)
+	pinned, err := openCloneRootWalkCreated(mount, subdir, true, nil, nil, unix.O_PATH, &created)
+	if err != nil {
+		return err
+	}
+	defer pinned.Close()
+	// Pin even unreadable directories before recording their original metadata
+	// and restricting them. Requested metadata is installed only on success.
+	var original unix.Stat_t
+	if err := unix.Fstat(int(pinned.Fd()), &original); err != nil {
+		return err
+	}
+	root, err := openPrivateRestoreDir(pinned, proc)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	// Restrict the destination before writing, including retries into an existing
-	// directory. Its requested mode/owner is installed only after successful restore.
-	var original unix.Stat_t
-	if err := unix.Fstat(int(root.Fd()), &original); err != nil {
-		return err
-	}
-	if err := root.Chmod(0700); err != nil {
-		return err
-	}
 	stageName := ".csi-restore-stage-" + rand.Text()
 	if err := unix.Mkdirat(int(root.Fd()), stageName, 0700); err != nil {
 		return err
@@ -223,7 +227,7 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 		return err
 	}
 	defer stage.Close()
-	r := &snapshotRestorer{ctx: ctx, root: root, stage: stage, stageName: stageName,
+	r := &snapshotRestorer{ctx: ctx, proc: proc, root: root, stage: stage, stageName: stageName,
 		dirs: map[string]*restoreDirectory{".": {identity: original, created: created}}, files: make(map[string]*restoreFile), pins: make(map[string]bool)}
 	cleaned := false
 	defer func() {
@@ -234,7 +238,7 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 	if err := stage.Chmod(0700); err != nil {
 		return err
 	}
-	var reader io.Reader = boundedArchiveReader(archive, limits.MaxArchiveSize)
+	var reader io.Reader = &snapshotContextReader{ctx: ctx, reader: boundedArchiveReader(archive, limits.MaxArchiveSize)}
 	if compression {
 		gz, err := gzip.NewReader(reader)
 		if err != nil {
@@ -243,12 +247,21 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 		defer gz.Close()
 		reader = gz
 	}
-	tr := tar.NewReader(reader)
+	// gzip can serve many reads from buffered input without consulting archive.
+	// Check cancellation on decompressed data too, including hidden metadata.
+	reader = &snapshotContextReader{ctx: ctx, reader: reader}
+	headers := &archiveTailReader{reader: reader}
+	tr := tar.NewReader(headers)
 	for count := int64(0); ; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// Next consumes PAX/GNU records internally. Bound every call separately
+		// from file payloads, as in validateCompletedArchive.
+		headers.headerRemaining = maxSnapshotHeaderBytes
+		headers.readingHeader = true
 		h, err := tr.Next()
+		headers.readingHeader = false
 		if err == io.EOF {
 			break
 		}
@@ -277,6 +290,12 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 		if err := r.entry(tr, h); err != nil {
 			return fmt.Errorf("restore %s: %w", h.Name, err)
 		}
+	}
+	// Tar EOF may precede gzip's trailer. Validate it before reporting success
+	// or exposing final directory permissions, allowing bounded zero padding
+	// produced by external tar tools rather than blindly draining a gzip bomb.
+	if err := validateRestoreTail(reader); err != nil {
+		return err
 	}
 	// Remove private pins before root metadata (including its mtime) is applied.
 	if err := r.cleanup(); err != nil {
@@ -335,6 +354,41 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 	return nil
 }
 
+// Follow only the verified procfs magic link for a live O_PATH directory fd.
+// This lets its owner restore working permissions without first requiring read
+// permission or resolving a replaceable destination name (including on retries).
+func openPrivateRestoreDir(pinned *os.File, proc int) (*os.File, error) {
+	if err := unix.Fchmodat(proc, strconv.Itoa(int(pinned.Fd())), 0700, 0); err != nil {
+		return nil, err
+	}
+	return openCloneDir(int(pinned.Fd()), ".", false)
+}
+
+// Permit ordinary tar record padding, but bound decompressed trailing work even
+// when the compressed input is tiny. The caller supplies a context-aware reader.
+func validateRestoreTail(reader io.Reader) error {
+	var buf [32 << 10]byte
+	remaining := int64(maxSnapshotHeaderBytes)
+	for {
+		n, err := reader.Read(buf[:min(int64(len(buf)), remaining+1)])
+		if int64(n) > remaining {
+			return fmt.Errorf("snapshot tar trailing padding exceeds limit")
+		}
+		for _, b := range buf[:n] {
+			if b != 0 {
+				return fmt.Errorf("unexpected data after tar end blocks")
+			}
+		}
+		remaining -= int64(n)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
 // Walk from the pinned root using at most two transient directory descriptors,
 // independent of both tree depth and entry count. A caller owns the returned fd.
 // Every previously visited component must still have its recorded identity;
@@ -356,7 +410,7 @@ func (r *snapshotRestorer) directory(name string) (*os.File, error) {
 		path = filepath.Join(path, part)
 		known := r.dirs[path]
 		var created bool
-		next, err := openCloneDirFlagsCreated(int(dir.Fd()), part, known == nil, 0700, unix.O_RDONLY, &created)
+		next, err := openCloneDirFlagsCreated(int(dir.Fd()), part, known == nil, 0700, unix.O_PATH, &created)
 		dir.Close()
 		if err != nil {
 			return nil, err
@@ -371,14 +425,21 @@ func (r *snapshotRestorer) directory(name string) (*os.File, error) {
 				next.Close()
 				return nil, fmt.Errorf("restore directory %q changed identity", path)
 			}
+		}
+		var opened *os.File
+		if known == nil {
+			opened, err = openPrivateRestoreDir(next, r.proc)
 		} else {
-			if err := next.Chmod(0700); err != nil {
-				next.Close()
-				return nil, err
-			}
+			opened, err = openCloneDir(int(next.Fd()), ".", false)
+		}
+		next.Close()
+		if err != nil {
+			return nil, err
+		}
+		if known == nil {
 			r.dirs[path] = &restoreDirectory{identity: identity, created: created}
 		}
-		dir = next
+		dir = opened
 	}
 	return dir, nil
 }
