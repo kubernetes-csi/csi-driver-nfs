@@ -22,6 +22,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -578,7 +579,12 @@ func TestRestoreStagedPinsAndDuplicateNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stage.Close()
-	r := &snapshotRestorer{ctx: context.Background(), root: rootFD, stage: stage, stageName: stageName,
+	proc, err := openCloneProc("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(proc)
+	r := &snapshotRestorer{ctx: context.Background(), proc: proc, root: rootFD, stage: stage, stageName: stageName,
 		dirs: make(map[string]*restoreDirectory), files: make(map[string]*restoreFile), pins: make(map[string]bool)}
 	entry := func(h *tar.Header, data string) {
 		t.Helper()
@@ -782,11 +788,15 @@ func TestRestoreRootFinalMode(t *testing.T) {
 
 // Cancel deterministically after one partial payload read, not between entries.
 type restoreCancelReader struct {
-	cancel context.CancelFunc
-	reads  int
+	cancel     context.CancelFunc
+	reads      int
+	beforeRead func()
 }
 
 func (r *restoreCancelReader) Read(p []byte) (int, error) {
+	if r.beforeRead != nil {
+		r.beforeRead()
+	}
 	r.reads++
 	if len(p) > 1024 {
 		p = p[:1024]
@@ -813,9 +823,30 @@ func TestRestoreCancelsDuringFileCopy(t *testing.T) {
 	defer stage.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	r := &snapshotRestorer{ctx: ctx, root: rootFD, stage: stage, stageName: stageName,
+	proc, err := openCloneProc("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(proc)
+	r := &snapshotRestorer{ctx: ctx, proc: proc, root: rootFD, stage: stage, stageName: stageName,
 		dirs: make(map[string]*restoreDirectory), files: make(map[string]*restoreFile), pins: make(map[string]bool)}
-	payload := &restoreCancelReader{cancel: cancel}
+	payload := &restoreCancelReader{cancel: cancel, beforeRead: func() {
+		// No destination temporary name may expose the inode during payload
+		// copying; the exact fresh inode must already be pinned privately.
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".csi-restore-") && entry.Name() != stageName {
+				t.Fatalf("temporary inode still visible during copy: %s", entry.Name())
+			}
+		}
+		pins, err := os.ReadDir(filepath.Join(root, stageName))
+		if err != nil || len(pins) != 1 {
+			t.Fatalf("private pins during copy = %v, %v; want one", pins, err)
+		}
+	}}
 	if err := os.WriteFile(filepath.Join(root, "file"), []byte("original"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -889,5 +920,96 @@ func TestRestorePAXExtendedTimestamps(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Linux POSIX ACL xattrs use a little-endian version followed by tag/perm/id
+// entries. Exercise the real filesystem ACL inheritance without setfacl or root.
+func restoreTestDefaultACL(t *testing.T, path string, uid uint32) {
+	t.Helper()
+	acl := binary.LittleEndian.AppendUint32(nil, 2)
+	for _, entry := range []struct {
+		tag, perm uint16
+		id        uint32
+	}{
+		{1, 7, ^uint32(0)},  // owner
+		{2, 4, uid},         // named user: read
+		{4, 0, ^uint32(0)},  // group
+		{16, 4, ^uint32(0)}, // mask
+		{32, 0, ^uint32(0)}, // other
+	} {
+		acl = binary.LittleEndian.AppendUint16(acl, entry.tag)
+		acl = binary.LittleEndian.AppendUint16(acl, entry.perm)
+		acl = binary.LittleEndian.AppendUint32(acl, entry.id)
+	}
+	if err := unix.Setxattr(path, "system.posix_acl_default", acl, 0); err != nil {
+		if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
+			t.Skipf("filesystem does not support POSIX ACLs: %v", err)
+		}
+		t.Fatal(err)
+	}
+}
+
+func restoreTestAccessACL(t *testing.T, path string) string {
+	t.Helper()
+	buf := make([]byte, 4096)
+	n, err := unix.Getxattr(path, "system.posix_acl_access", buf)
+	if errors.Is(err, unix.ENODATA) {
+		return ""
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(buf[:n])
+}
+
+func TestRestoreRegularFileInheritsDestinationACL(t *testing.T) {
+	for _, childACL := range []bool{false, true} {
+		t.Run(fmt.Sprintf("child-acl=%v", childACL), func(t *testing.T) {
+			root := t.TempDir()
+			dst := filepath.Join(root, "dst")
+			child := filepath.Join(dst, "child")
+			// Create child before adding root's default ACL: it must not inherit
+			// root's named-user grant unless explicitly configured below.
+			if err := os.MkdirAll(child, 0700); err != nil {
+				t.Fatal(err)
+			}
+			restoreTestDefaultACL(t, dst, 12345)
+			if childACL {
+				restoreTestDefaultACL(t, child, 12346)
+			}
+			// Model normal fresh-inode creation and final chmod in this parent.
+			// Compare the entire real access ACL, including the effective mask.
+			probe := filepath.Join(child, "probe")
+			if err := os.WriteFile(probe, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(probe, 0640); err != nil {
+				t.Fatal(err)
+			}
+			wantACL := restoreTestAccessACL(t, probe)
+			if childACL && wantACL == "" {
+				t.Fatal("probe failed to inherit destination default ACL")
+			}
+			archive := filepath.Join(root, "archive")
+			restoreTestArchive(t, archive, false,
+				&tar.Header{Name: "child/file", Typeflag: tar.TypeReg, Mode: 0640, Size: 8},
+				&tar.Header{Name: "alias", Typeflag: tar.TypeLink, Linkname: "child/file"})
+			if err := unpackArchive(archive, dst, false, TarLimits{}); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"child/file", "alias"} {
+				path := filepath.Join(dst, name)
+				restoreTestRead(t, path, "restored")
+				if got := restoreTestAccessACL(t, path); got != wantACL {
+					t.Errorf("%s ACL = %x, want destination-parent ACL %x", name, got, wantACL)
+				}
+				info, err := os.Stat(path)
+				if err != nil || info.Mode().Perm() != 0640 {
+					t.Fatalf("%s metadata = %v, %v; want mode 0640", name, info, err)
+				}
+			}
+			restoreTestNoTemps(t, dst)
+		})
 	}
 }

@@ -501,16 +501,29 @@ func (r *snapshotRestorer) entry(reader io.Reader, h *tar.Header) error {
 	switch h.Typeflag {
 	case tar.TypeReg, tar.TypeRegA:
 		pin := "file-" + rand.Text()
-		fd, err := unix.Openat(int(r.stage.Fd()), pin, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+		// Create under the restricted destination parent so the inode inherits
+		// that directory's default ACL, not the root staging directory's ACL.
+		fd, err := unix.Openat(pfd, tmp, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 		if err != nil {
 			return err
 		}
-		file := os.NewFile(uintptr(fd), pin)
+		file := os.NewFile(uintptr(fd), tmp)
 		defer file.Close()
+		// Pin the opened inode, never a replaceable temporary pathname. The
+		// verified procfs fd link supports unprivileged callers unlike
+		// linkat(AT_EMPTY_PATH), which requires CAP_DAC_READ_SEARCH.
+		if err := unix.Linkat(r.proc, strconv.Itoa(fd), int(r.stage.Fd()), pin, unix.AT_SYMLINK_FOLLOW); err != nil {
+			return err
+		}
 		retained = &restoreFile{name: pin}
 		// Track even unpublished/failed entries so deferred cleanup retries any
 		// failed unlink and reports it instead of silently leaking pinned data.
 		r.pins[pin] = true
+		// Remove the public temporary name before writing or applying metadata.
+		// Publication below links only from the private exact-inode pin.
+		if err := unix.Unlinkat(pfd, tmp, 0); err != nil {
+			return err
+		}
 		if _, err := io.CopyN(file, &snapshotContextReader{ctx: r.ctx, reader: reader}, h.Size); err != nil {
 			return err
 		}
