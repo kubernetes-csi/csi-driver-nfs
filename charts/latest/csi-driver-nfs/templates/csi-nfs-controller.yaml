@@ -26,11 +26,9 @@ spec:
       dnsPolicy: {{ .Values.controller.dnsPolicy }}
       serviceAccountName: {{ .Values.serviceAccount.controller }}
     # runOnControlPlane=true or runOnMaster=true only takes effect if affinity is not set
-    {{- if tpl "{{ .Values.controller.affinity }}" . | contains "nodeSelectorTerms" }}
-      {{- with .Values.controller.affinity }}
+    {{- if .Values.controller.affinity }}
       affinity:
-{{ toYaml . | indent 8 }}
-      {{- end }}
+{{ toYaml .Values.controller.affinity | indent 8 }}
     {{- else if or .Values.controller.runOnControlPlane .Values.controller.runOnMaster}}
       affinity:
         nodeAffinity:
