@@ -129,6 +129,12 @@ These are StorageClass (or static PV `volumeAttributes`) parameters. The PVC API
  - `${pvc.metadata.namespace}`
  - `${pv.metadata.name}`
 
+#### NFSv3 file locking
+> NFSv3 mounts use file locking unless `nolock` is set. This requires `rpcbind` to be running on every node that mounts the volume, including the node where the controller runs. The driver container starts `rpc.statd` when needed, but it does not run `rpcbind`.
+ - without `rpcbind` on the node, the mount fails with `rpc.statd is not running but is required for remote locking`
+ - with the `nolock` mount option `rpcbind` is not needed, but locks are only visible to applications on the same node
+ - NFSv4 does not need `rpcbind`
+
 #### provide `mountOptions` for `DeleteVolume` and `DeleteSnapshot`
 > since `DeleteVolumeRequest` and `DeleteSnapshotRequest` does not provide `mountOptions`, following is the workaround to provide `mountOptions` for `DeleteVolume` and `DeleteSnapshot`, check details [here](https://github.com/kubernetes-csi/csi-driver-nfs/issues/260)
   - create a secret with `mountOptions`
