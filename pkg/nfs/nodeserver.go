@@ -148,31 +148,35 @@ func (ns *NodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 	}
 
 	notMnt, err := ns.mounter.IsLikelyNotMountPoint(targetPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			if err := os.MkdirAll(targetPath, os.FileMode(mountPermissions)); err != nil {
-				return nil, status.Error(codes.Internal, err.Error())
-			}
-			notMnt = true
-		} else {
+	var stale bool
+	switch {
+	case os.IsNotExist(err):
+		if err := os.MkdirAll(targetPath, os.FileMode(mountPermissions)); err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
-	}
-	if !notMnt {
-		// check if the existing mount is stale (e.g. after NFS server restart)
-		if _, err := lstatFunc(targetPath); err != nil && os.IsPermission(err) {
+	case err != nil:
+		// On Linux, statx or stat can report ESTALE before the Lstat check below.
+		if !isStaleFileHandle(err) {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		stale = true
+	case !notMnt:
+		_, err := lstatFunc(targetPath)
+		if os.IsPermission(err) {
 			return &csi.NodePublishVolumeResponse{}, nil
-		} else if err != nil && isStaleFileHandle(err) {
-			klog.Warningf("NodePublishVolume: detected stale mount at %s, attempting remount", targetPath)
-			if unmountErr := ns.mounter.Unmount(targetPath); unmountErr != nil {
-				return nil, status.Errorf(codes.Internal, "failed to unmount stale mount %s: %v", targetPath, unmountErr)
-			}
-			// fall through to remount
-		} else {
+		}
+		stale = isStaleFileHandle(err)
+		if !stale {
 			if err := ns.applyUIDGID(targetPath, uid, gid, readOnly, req.GetVolumeContext()); err != nil {
 				return nil, status.Error(codes.Internal, err.Error())
 			}
 			return &csi.NodePublishVolumeResponse{}, nil
+		}
+	}
+	if stale {
+		klog.Warningf("NodePublishVolume: detected stale mount at %s, attempting remount", targetPath)
+		if unmountErr := ns.mounter.Unmount(targetPath); unmountErr != nil {
+			return nil, status.Errorf(codes.Internal, "failed to unmount stale mount %s: %v", targetPath, unmountErr)
 		}
 	}
 
