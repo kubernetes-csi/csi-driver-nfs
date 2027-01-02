@@ -423,7 +423,7 @@ func (r *snapshotRestorer) entry(reader io.Reader, h *tar.Header) error {
 		// Track even unpublished/failed entries so deferred cleanup retries any
 		// failed unlink and reports it instead of silently leaking pinned data.
 		r.pins[pin] = true
-		if _, err := io.CopyN(file, reader, h.Size); err != nil {
+		if _, err := io.CopyN(file, &snapshotContextReader{ctx: r.ctx, reader: reader}, h.Size); err != nil {
 			return err
 		}
 		// Surface delayed write/close failures before publishing the fresh inode.

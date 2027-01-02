@@ -731,6 +731,10 @@ func TestRestoreRootFinalMode(t *testing.T) {
 						if err := os.MkdirAll(dst, 0700); err != nil {
 							t.Fatal(err)
 						}
+						// Ignore inherited setgid when setting up this mode matrix.
+						if err := unix.Chmod(dst, 0700); err != nil {
+							t.Fatal(err)
+						}
 					}
 					var headers []*tar.Header
 					if headerMode != 0 {
@@ -769,4 +773,57 @@ func TestRestoreRootFinalMode(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Cancel deterministically after one partial payload read, not between entries.
+type restoreCancelReader struct {
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (r *restoreCancelReader) Read(p []byte) (int, error) {
+	r.reads++
+	if len(p) > 1024 {
+		p = p[:1024]
+	}
+	for i := range p {
+		p[i] = 'x'
+	}
+	r.cancel()
+	return len(p), nil
+}
+
+func TestRestoreCancelsDuringFileCopy(t *testing.T) {
+	root := t.TempDir()
+	rootFD, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootFD.Close()
+	stageName := ".csi-restore-stage-test"
+	stage, err := openCloneDirMode(int(rootFD.Fd()), stageName, true, 0700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stage.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := &snapshotRestorer{ctx: ctx, root: rootFD, stage: stage, stageName: stageName,
+		dirs: make(map[string]*restoreDirectory), files: make(map[string]*restoreFile), pins: make(map[string]bool)}
+	payload := &restoreCancelReader{cancel: cancel}
+	if err := os.WriteFile(filepath.Join(root, "file"), []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err = r.entry(payload, &tar.Header{Name: "file", Typeflag: tar.TypeReg, Mode: 0600, Size: 1 << 20, Uid: os.Getuid(), Gid: os.Getgid()})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("entry error = %v, want context.Canceled", err)
+	}
+	if payload.reads != 1 {
+		t.Fatalf("read payload %d times after cancellation; want one read", payload.reads)
+	}
+	restoreTestRead(t, filepath.Join(root, "file"), "original")
+	if err := r.cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	restoreTestNoTemps(t, root)
 }
