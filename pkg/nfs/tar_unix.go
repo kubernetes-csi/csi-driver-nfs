@@ -21,27 +21,10 @@ package nfs
 import (
 	"archive/tar"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"syscall"
 )
-
-// openArchiveForRead opens path for reading without following symlinks and
-// without blocking on FIFOs. Under an attacker-controlled path (the snapshot
-// archive lives on NFS), symlink replacement is refused by the kernel
-// (O_NOFOLLOW → ELOOP) and FIFO replacement returns ENXIO instead of
-// blocking os.Open forever (O_NONBLOCK). Regular-file I/O with O_NONBLOCK is
-// a no-op on Linux, so no extra fcntl is needed after the mode check in
-// checkArchiveFile confirms the descriptor is a regular file.
-func openArchiveForRead(path string) (*os.File, error) {
-	flag := os.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
-	f, err := os.OpenFile(path, flag, 0)
-	if err != nil {
-		return nil, fmt.Errorf("opening archive %s: %w", path, err)
-	}
-	return f, nil
-}
 
 // tarRestoreFileOwner gives an extracted file the owner recorded in the
 // archive. It works on the open file, so replacing the path with a symlink
@@ -52,18 +35,6 @@ func tarRestoreFileOwner(f *os.File, header *tar.Header, skipped *tarSkippedOwne
 		return err
 	}
 	return tarRestoreOwner(info, header, skipped, f.Chown)
-}
-
-// tarRestorePathOwner does the same for directories and symlinks, without
-// following a symlink at path.
-func tarRestorePathOwner(path string, header *tar.Header, skipped *tarSkippedOwners) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	return tarRestoreOwner(info, header, skipped, func(uid, gid int) error {
-		return os.Lchown(path, uid, gid)
-	})
 }
 
 // tarRestoreOwner uses only the numeric IDs, because user names in the archive

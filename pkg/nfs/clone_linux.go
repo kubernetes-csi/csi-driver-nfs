@@ -101,9 +101,21 @@ func openCloneDirMode(parent int, name string, create bool, mode uint32) (*os.Fi
 }
 
 func openCloneDirFlags(parent int, name string, create bool, mode uint32, flags int) (*os.File, error) {
+	return openCloneDirFlagsCreated(parent, name, create, mode, flags, nil)
+}
+
+// created reports the mkdir result, not a separate pathname existence check.
+func openCloneDirFlagsCreated(parent int, name string, create bool, mode uint32, flags int, created *bool) (*os.File, error) {
+	if created != nil {
+		*created = false
+	}
 	if create {
-		if err := unix.Mkdirat(parent, name, mode); err != nil && !errors.Is(err, unix.EEXIST) {
+		err := unix.Mkdirat(parent, name, mode)
+		if err != nil && !errors.Is(err, unix.EEXIST) {
 			return nil, err
+		}
+		if created != nil {
+			*created = err == nil
 		}
 	}
 	fd, err := unix.Openat(parent, name, flags|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -135,6 +147,13 @@ func openCloneRootWalk(mount, subdir string, create bool, source *unix.Stat_t, a
 // Publication parents need only write/search access; traversal roots still need
 // readable descriptors for enumeration, ACLs, and metadata operations.
 func openCloneRootWalkFlags(mount, subdir string, create bool, source *unix.Stat_t, ancestors *[]*os.File, flags int) (*os.File, error) {
+	return openCloneRootWalkCreated(mount, subdir, create, source, ancestors, flags, nil)
+}
+
+func openCloneRootWalkCreated(mount, subdir string, create bool, source *unix.Stat_t, ancestors *[]*os.File, flags int, created *bool) (*os.File, error) {
+	if created != nil {
+		*created = false
+	}
 	// Do not clean away dot-dot before validation. Absolute subdirectories and
 	// traversal are never valid even if the final result would be inside mount.
 	if subdir == "" || strings.HasPrefix(subdir, "/") {
@@ -180,7 +199,11 @@ func openCloneRootWalkFlags(mount, subdir string, create bool, source *unix.Stat
 			// Generated parents must remain traversable for other volumes.
 			mode = 0700
 		}
-		next, err := openCloneDirFlags(int(dir.Fd()), part, create, mode, unix.O_PATH)
+		var rootCreated *bool
+		if i == len(parts)-1 {
+			rootCreated = created
+		}
+		next, err := openCloneDirFlagsCreated(int(dir.Fd()), part, create, mode, unix.O_PATH, rootCreated)
 		if ancestors != nil {
 			*ancestors = append(*ancestors, dir)
 		} else {
