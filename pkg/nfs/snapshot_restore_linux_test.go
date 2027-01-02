@@ -533,7 +533,7 @@ func TestRestoreRejectsDirectoryIdentityReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unix.Close(proc)
-	r := &snapshotRestorer{proc: proc, root: f, dirs: make(map[string]*restoreDirectory)}
+	r := &snapshotRestorer{ctx: context.Background(), proc: proc, root: f, dirs: make(map[string]*restoreDirectory)}
 	dir, err := r.directory("a/b")
 	if err != nil {
 		t.Fatal(err)

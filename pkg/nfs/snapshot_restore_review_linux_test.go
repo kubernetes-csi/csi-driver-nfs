@@ -31,6 +31,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // Exercise real owner permission checks, not root's DAC override. This also
@@ -469,5 +471,51 @@ func testRestoreRootFinalizedLast(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Cancel once the first component exists, without timing-dependent goroutines.
+// The second component must never be created, and the current fd must close.
+func TestRestoreReviewDirectoryCancellation(t *testing.T) {
+	root := t.TempDir()
+	rootFD, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootFD.Close()
+	proc, err := openCloneProc("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(proc)
+	r := &snapshotRestorer{
+		ctx:  &restoreCancelContext{Context: context.Background(), path: filepath.Join(root, "a")},
+		proc: proc, root: rootFD, dirs: make(map[string]*restoreDirectory),
+	}
+	before, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 32; attempt++ {
+		dir, err := r.directory("a/b/c")
+		if dir != nil {
+			dir.Close()
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("directory error = %v, want context.Canceled", err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "a/b")); !os.IsNotExist(err) {
+		t.Fatalf("traversal continued after cancellation: %v", err)
+	}
+	after, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("directory descriptors leaked: before=%d after=%d", len(before), len(after))
 	}
 }

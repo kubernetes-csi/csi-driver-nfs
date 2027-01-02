@@ -410,6 +410,9 @@ func validateRestoreTail(reader io.Reader) error {
 // another client, and device/inode checks do not defend against inode recycling
 // by a same-identity writer or an untrustworthy NFS server.
 func (r *snapshotRestorer) directory(name string) (*os.File, error) {
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
+	}
 	name = filepath.Clean(name)
 	// Reject before opening, creating or changing any parent. Check before
 	// splitting too, so a hostile name cannot allocate a huge component slice.
@@ -425,6 +428,12 @@ func (r *snapshotRestorer) directory(name string) (*os.File, error) {
 	}
 	path := ""
 	for _, part := range strings.Split(name, string(filepath.Separator)) {
+		// Cancellation cannot interrupt an in-flight NFS syscall, but must
+		// stop before starting another component and release the current fd.
+		if err := r.ctx.Err(); err != nil {
+			dir.Close()
+			return nil, err
+		}
 		path = filepath.Join(path, part)
 		known := r.dirs[path]
 		var created bool
