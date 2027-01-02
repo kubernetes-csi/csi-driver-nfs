@@ -316,7 +316,14 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 	for name := range r.dirs {
 		names = append(names, name)
 	}
-	sort.Slice(names, func(i, j int) bool { return len(names[i]) > len(names[j]) })
+	sort.Slice(names, func(i, j int) bool {
+		// "." ties with one-character children by length but must always be
+		// last: final root permissions may prevent reopening any descendant.
+		if names[i] == "." || names[j] == "." {
+			return names[j] == "." && names[i] != "."
+		}
+		return len(names[i]) > len(names[j])
+	})
 	for _, name := range names {
 		d := r.dirs[name]
 		h := d.header

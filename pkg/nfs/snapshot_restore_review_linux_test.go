@@ -43,6 +43,7 @@ func TestRestoreReviewPermissions(t *testing.T) {
 		}
 		t.Run("search-only-source", testRestoreSearchOnlySource)
 		t.Run("unreadable-destination-retry", testRestoreUnreadableDestination)
+		t.Run("root-finalized-last", testRestoreRootFinalizedLast)
 		return
 	}
 	executable, err := os.Executable()
@@ -427,6 +428,46 @@ func TestRestoreReviewDirectoryDepth(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// Repeat to exercise both map iteration orders: "." and "a" have equal length.
+func testRestoreRootFinalizedLast(t *testing.T) {
+	for _, mode := range []os.FileMode{0000, 0300} {
+		for _, compression := range []bool{false, true} {
+			t.Run(fmt.Sprintf("mode=%o/gzip=%v", mode, compression), func(t *testing.T) {
+				root := t.TempDir()
+				archive := filepath.Join(root, "archive")
+				restoreTestArchive(t, archive, compression,
+					&tar.Header{Name: ".", Typeflag: tar.TypeDir, Mode: int64(mode)},
+					&tar.Header{Name: "a", Typeflag: tar.TypeDir, Mode: 0511},
+					&tar.Header{Name: "a/file", Typeflag: tar.TypeReg, Mode: 0600, Size: 8})
+				for attempt := 0; attempt < 32; attempt++ {
+					dst := filepath.Join(root, fmt.Sprint(attempt))
+					err := TarUnpack(archive, dst, compression, TarLimits{})
+					info, statErr := os.Stat(dst)
+					// Restore traversal permissions even on failure so test cleanup
+					// does not mask the original assertion with an EACCES.
+					if chmodErr := os.Chmod(dst, 0700); chmodErr != nil {
+						t.Fatal(chmodErr)
+					}
+					childInfo, childErr := os.Stat(filepath.Join(dst, "a"))
+					if chmodErr := os.Chmod(filepath.Join(dst, "a"), 0700); chmodErr != nil {
+						t.Fatal(chmodErr)
+					}
+					if err != nil {
+						t.Fatalf("attempt %d: %v", attempt, err)
+					}
+					if statErr != nil || info.Mode().Perm() != mode {
+						t.Fatalf("root mode = %v, %v; want %o", info, statErr, mode)
+					}
+					if childErr != nil || childInfo.Mode().Perm() != 0511 {
+						t.Fatalf("child mode = %v, %v; want 0511", childInfo, childErr)
+					}
+					restoreTestRead(t, filepath.Join(dst, "a/file"), "restored")
+				}
+			})
 		}
 	}
 }
