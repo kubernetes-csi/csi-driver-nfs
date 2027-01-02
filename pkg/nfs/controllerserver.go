@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -182,6 +181,7 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 
 	// Validate clone topology before even mounting the destination export.
 	isVolumeClone := req.GetVolumeContentSource().GetVolume() != nil
+	isSnapshotRestore := req.GetVolumeContentSource().GetSnapshot() != nil
 	if isVolumeClone {
 		srcVol, err := getNfsVolFromID(req.GetVolumeContentSource().GetVolume().GetVolumeId())
 		if err != nil {
@@ -206,13 +206,13 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		}
 	}()
 
-	// Volume clones create and update directories through confined handles.
+	// Clones and snapshot restores update directories through confined handles.
 	// Create subdirectory under base-dir
 	internalVolumePath, err := getInternalVolumePath(cs.Driver.workingMountDir, nfsVol)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "%v", err)
 	}
-	if !isVolumeClone {
+	if !isVolumeClone && !isSnapshotRestore {
 		if err = os.MkdirAll(internalVolumePath, 0777); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to make subdirectory: %v", err)
 		}
@@ -228,15 +228,18 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		if err := cs.copyFromVolumeWithOptions(ctx, req, nfsVol, cloneOptions{mode: uint32(mountPermissions), uid: uid, gid: gid}); err != nil {
 			return nil, err
 		}
+	} else if isSnapshotRestore {
+		if err := cs.copyFromSnapshotWithOptions(ctx, req, nfsVol, cloneOptions{mode: uint32(mountPermissions), uid: uid, gid: gid}); err != nil {
+			return nil, err
+		}
 	} else if req.GetVolumeContentSource() != nil {
 		if err := cs.copyVolume(ctx, req, nfsVol); err != nil {
 			return nil, err
 		}
 	}
 
-	// Apply after snapshot restore, which can overwrite the destination owner.
-	// Volume clones apply requested ownership through the destination handle.
-	if !isVolumeClone {
+	// Clones and restores apply requested ownership through the destination handle.
+	if !isVolumeClone && !isSnapshotRestore {
 		if err := chownIfOwnerMismatch(internalVolumePath, uid, gid); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to chown subdirectory: %v", err)
 		}
@@ -603,87 +606,55 @@ func (cs *ControllerServer) internalUnmount(ctx context.Context, vol *nfsVolume)
 	return err
 }
 
-// useTarCommandForSnapshot reports whether the external tar CLI should
-// unpack a snapshot. Creation always uses the rooted Go packer. Size limits
-// are only enforced by the Go implementation, so any limit disables the CLI.
-func (cs *ControllerServer) useTarCommandForSnapshot(limits TarLimits) bool {
-	if !cs.Driver.useTarCommandInSnapshot {
-		return false
-	}
-	if limits.hasLimits() {
-		klog.V(2).Infof("ignoring --use-tar-command-in-snapshot because snapshot size limits are set")
-		return false
-	}
-	return true
+// useTarCommandForSnapshot is retained for compatibility with the flag. Both
+// creation and restore require the rooted implementation, regardless of limits.
+func (cs *ControllerServer) useTarCommandForSnapshot(_ TarLimits) bool {
+	return false
 }
 
-// copyFromSnapshot expects dstVol to be mounted by the caller. It must not
-// unmount it, because CreateVolume still sets the owner after the copy.
+// copyFromSnapshot expects dstVol to be mounted by the caller, which owns
+// the destination mount for the entire restore, including ownership updates.
 func (cs *ControllerServer) copyFromSnapshot(ctx context.Context, req *csi.CreateVolumeRequest, dstVol *nfsVolume) error {
+	return cs.copyFromSnapshotWithOptions(ctx, req, dstVol, cloneOptions{uid: unsetOwner, gid: unsetOwner})
+}
+
+func (cs *ControllerServer) copyFromSnapshotWithOptions(ctx context.Context, req *csi.CreateVolumeRequest, dstVol *nfsVolume, options cloneOptions) error {
 	snap, err := getNfsSnapFromID(req.VolumeContentSource.GetSnapshot().GetSnapshotId())
 	if err != nil {
 		return status.Error(codes.NotFound, err.Error())
 	}
 	snapVol := volumeFromSnapshot(snap)
-
+	srcMount, err := getInternalMountPath(cs.Driver.workingMountDir, snapVol)
+	if err != nil {
+		return status.Errorf(codes.Internal, "%v", err)
+	}
+	dstMount, err := getInternalMountPath(cs.Driver.workingMountDir, dstVol)
+	if err != nil {
+		return status.Errorf(codes.Internal, "%v", err)
+	}
+	// CreateVolume owns the destination mount for the entire operation. Do not
+	// remount/unmount it here, including while restore holds directory handles.
+	if srcMount == dstMount {
+		return status.Error(codes.InvalidArgument, "snapshot and destination mount paths must differ")
+	}
 	var volCap *csi.VolumeCapability
 	if len(req.GetVolumeCapabilities()) > 0 {
 		volCap = req.GetVolumeCapabilities()[0]
 	}
-
-	if err = cs.internalMount(ctx, snapVol, nil, volCap); err != nil {
+	if err := cs.internalMount(ctx, snapVol, nil, volCap); err != nil {
 		return status.Errorf(codes.Internal, "failed to mount src nfs server for snapshot volume copy: %v", err)
 	}
 	defer func() {
-		if err = cs.internalUnmount(ctx, snapVol); err != nil {
-			klog.Warningf("failed to unmount src nfs server after snapshot volume copy: %v", err)
+		if err := cs.internalUnmount(ctx, snapVol); err != nil {
+			klog.Warningf("failed to unmount snapshot source: %v", err)
 		}
 	}()
-
-	// untar snapshot archive to dst path
-	snapInternalVolPath, err := getInternalVolumePath(cs.Driver.workingMountDir, snapVol)
-	if err != nil {
-		return status.Errorf(codes.Internal, "%v", err)
+	if cs.Driver.useTarCommandInSnapshot {
+		klog.V(2).Info("ignoring deprecated --use-tar-command-in-snapshot; using rooted snapshot restore")
 	}
-	// Try compressed archive first for backward compatibility, then uncompressed
-	enableCompression := true
-	snapPath := filepath.Join(snapInternalVolPath, snap.archiveName(true))
-	if _, err := os.Stat(snapPath); os.IsNotExist(err) {
-		// Try uncompressed archive
-		snapPath = filepath.Join(snapInternalVolPath, snap.archiveName(false))
-		enableCompression = false
-	}
-	dstPath, err := getInternalVolumePath(cs.Driver.workingMountDir, dstVol)
-	if err != nil {
-		return status.Errorf(codes.Internal, "%v", err)
-	}
-	klog.V(2).Infof("copy volume from snapshot %v -> %v", snapPath, dstPath)
-
-	limits := cs.Driver.snapshotTarLimits()
-	// Defense-in-depth: TarUnpack already enforces MaxArchiveSize on the Go path
-	// (via checkArchiveFile), and useTarCommandForSnapshot disables the external
-	// tar CLI whenever any limit is set. Keep this pre-check so that if either
-	// invariant is ever relaxed, an oversized archive is still rejected before
-	// the CLI path extracts it.
-	if err := checkArchiveSize(snapPath, limits); err != nil {
+	if err := restoreSnapshot(ctx, srcMount, snapVol.subDir, dstMount, dstVol.subDir, snap, cs.Driver.snapshotTarLimits(), options); err != nil {
 		return status.Errorf(codes.Internal, "failed to copy volume for snapshot: %v", err)
 	}
-	if cs.useTarCommandForSnapshot(limits) {
-		var tarArgs []string
-		if enableCompression {
-			tarArgs = []string{"-xzvf", snapPath, "-C", dstPath}
-		} else {
-			tarArgs = []string{"-xvf", snapPath, "-C", dstPath}
-		}
-		if out, err := exec.Command("tar", tarArgs...).CombinedOutput(); err != nil {
-			return status.Errorf(codes.Internal, "failed to copy volume for snapshot: %v: %v", err, string(out))
-		}
-	} else {
-		if err := TarUnpack(snapPath, dstPath, enableCompression, limits); err != nil {
-			return status.Errorf(codes.Internal, "failed to copy volume for snapshot: %v", err)
-		}
-	}
-	klog.V(2).Infof("volume copied from snapshot %v -> %v", snapPath, dstPath)
 	return nil
 }
 

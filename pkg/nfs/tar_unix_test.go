@@ -29,6 +29,7 @@ import (
 )
 
 func TestTarUnpackRejectsSymlinkArchive(t *testing.T) {
+	requireSnapshotRestore(t)
 	dir := t.TempDir()
 	target := filepath.Join(dir, "real.tar")
 	if err := os.WriteFile(target, []byte("payload"), 0o644); err != nil {
@@ -45,6 +46,7 @@ func TestTarUnpackRejectsSymlinkArchive(t *testing.T) {
 }
 
 func TestTarUnpackRejectsFIFOArchive(t *testing.T) {
+	requireSnapshotRestore(t)
 	dir := t.TempDir()
 	archive := filepath.Join(dir, "snap.tar")
 	if err := syscall.Mkfifo(archive, 0o644); err != nil {
@@ -76,6 +78,7 @@ func TestTarUnpackRejectsFIFOArchive(t *testing.T) {
 // and accepted as an "empty archive". The regular-file gate now fires
 // regardless of MaxArchiveSize.
 func TestTarUnpackRejectsFIFOArchiveWithoutMaxArchiveSize(t *testing.T) {
+	requireSnapshotRestore(t)
 	dir := t.TempDir()
 	archive := filepath.Join(dir, "snap.tar")
 	if err := syscall.Mkfifo(archive, 0o644); err != nil {
@@ -113,6 +116,7 @@ func TestTarPackRejectsFIFOSource(t *testing.T) {
 }
 
 func TestTarUnpackPreservesOwnership(t *testing.T) {
+	requireSnapshotRestore(t)
 	if os.Geteuid() != 0 {
 		t.Skip("changing file ownership requires root")
 	}
@@ -171,6 +175,7 @@ func TestTarUnpackPreservesOwnership(t *testing.T) {
 // The restored owner must not get access to a directory while entries are still
 // being written to it.
 func TestTarUnpackRestoresDirectoryOwnerLast(t *testing.T) {
+	requireSnapshotRestore(t)
 	if os.Geteuid() != 0 {
 		t.Skip("changing file ownership requires root")
 	}
@@ -209,6 +214,7 @@ func TestTarUnpackRestoresDirectoryOwnerLast(t *testing.T) {
 // A restore must still succeed when the driver may not change ownership, for
 // example on an export with root_squash.
 func TestTarUnpackWithoutChownPermission(t *testing.T) {
+	requireSnapshotRestore(t)
 	if os.Geteuid() == 0 {
 		t.Skip("root may change file ownership")
 	}
