@@ -210,6 +210,7 @@ func generateFileSystem(t *testing.T, inputPath string) {
 }
 
 func TestUnpackZipSlip(t *testing.T) {
+	requireSnapshotRestore(t)
 	// Arrange: produce malicious archive
 	inputDir := t.TempDir()
 
@@ -272,6 +273,7 @@ func TestUnpackZipSlip(t *testing.T) {
 }
 
 func TestUnpackZipSlipAbsoluteName(t *testing.T) {
+	requireSnapshotRestore(t)
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	if err := tw.WriteHeader(&tar.Header{
@@ -305,6 +307,7 @@ func TestUnpackZipSlipAbsoluteName(t *testing.T) {
 // segment-based check should treat ".." only as a path component, never as
 // an arbitrary substring. Regression guard for review comment on PR #1255.
 func TestUnpackAllowsDoubleDotInFilename(t *testing.T) {
+	requireSnapshotRestore(t)
 	const fileName = "report..txt"
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
@@ -428,6 +431,7 @@ func TestSymlinks(t *testing.T) {
 }
 
 func TestTarUnpackPreservesTimestamps(t *testing.T) {
+	requireSnapshotRestore(t)
 	requireSnapshotPacking(t)
 	// Create a source directory with known timestamps
 	srcDir := t.TempDir()
@@ -484,6 +488,7 @@ func TestTarUnpackPreservesTimestamps(t *testing.T) {
 }
 
 func TestUnpackLimits(t *testing.T) {
+	requireSnapshotRestore(t)
 	requireSnapshotPacking(t)
 	srcDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(srcDir, "a.txt"), []byte("hello world"), 0644); err != nil {
@@ -639,6 +644,7 @@ func TestPackStopsWhenArchiveSizeExceeded(t *testing.T) {
 // short-circuited (they only fire on IsRegular()), letting the entry
 // stream unbounded bytes into an ordinary file on disk.
 func TestTarUnpackRejectsUnsupportedTypeflag(t *testing.T) {
+	requireSnapshotRestore(t)
 	archive := filepath.Join(t.TempDir(), "weird.tar")
 	f, err := os.Create(archive)
 	if err != nil {
@@ -674,6 +680,7 @@ func TestTarUnpackRejectsUnsupportedTypeflag(t *testing.T) {
 }
 
 func TestTarUnpackBoundsBytesReadPastValidatedSize(t *testing.T) {
+	requireSnapshotRestore(t)
 	requireSnapshotPacking(t)
 	// End-to-end path: an archive that grows between initial write and
 	// TarUnpack must be rejected. Note that in this shape checkArchiveFile
@@ -750,7 +757,7 @@ func TestBoundedArchiveReaderCapsPostValidationGrowth(t *testing.T) {
 	}
 
 	// Negative limit is equivalent to "unbounded" per boundedArchiveReader's
-	// contract (matches how checkArchiveSize treats it). Guard against a
+	// contract (matches how checkArchiveFile treats it). Guard against a
 	// future refactor that starts passing io.LimitReader a negative n.
 	src = bytes.NewReader(bytes.Repeat([]byte{'x'}, 100))
 	r = boundedArchiveReader(src, -1)
@@ -802,6 +809,7 @@ func TestTarPackRejectsSymlinkDestination(t *testing.T) {
 // Without explicit Typeflag handling, hard-link entries report regular
 // file mode with Size==0, causing silent data loss on restore.
 func TestTarUnpackHardLink(t *testing.T) {
+	requireSnapshotRestore(t)
 	// Build a tar archive containing a regular file and a hard link to it.
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
@@ -862,6 +870,7 @@ func TestTarUnpackHardLink(t *testing.T) {
 // TestTarUnpackHardLinkEscapeRejected verifies that a hard-link entry
 // whose target points outside the extraction directory is rejected.
 func TestTarUnpackHardLinkEscapeRejected(t *testing.T) {
+	requireSnapshotRestore(t)
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	if err := tw.WriteHeader(&tar.Header{
@@ -891,6 +900,7 @@ func TestTarUnpackHardLinkEscapeRejected(t *testing.T) {
 // TestTarUnpackRejectsMalformedDirSize verifies that a directory entry
 // with a non-zero Size is rejected before the payload is decompressed.
 func TestTarUnpackRejectsMalformedDirSize(t *testing.T) {
+	requireSnapshotRestore(t)
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	if err := tw.WriteHeader(&tar.Header{
@@ -920,6 +930,7 @@ func TestTarUnpackRejectsMalformedDirSize(t *testing.T) {
 // whose target traverses through an intermediate symlink outside the
 // extraction directory is rejected.
 func TestTarUnpackHardLinkSymlinkTraversal(t *testing.T) {
+	requireSnapshotRestore(t)
 	// Build an archive: symlink "pivot" -> "..", then hardlink to "pivot/x"
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
