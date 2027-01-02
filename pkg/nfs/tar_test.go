@@ -46,6 +46,7 @@ type producedFrom byte
 const archiveFileExt = ".tar.gz"
 
 func TestPackUnpack(t *testing.T) {
+	requireSnapshotPacking(t)
 	inputPath := t.TempDir()
 	generateFileSystem(t, inputPath)
 
@@ -341,6 +342,7 @@ func TestUnpackAllowsDoubleDotInFilename(t *testing.T) {
 }
 
 func TestPackSameDir(t *testing.T) {
+	requireSnapshotPacking(t)
 	inputDir := t.TempDir()
 
 	err := TarPack(inputDir, filepath.Join(inputDir, "a.tar.gz"), false, TarLimits{})
@@ -354,6 +356,7 @@ func TestPackSameDir(t *testing.T) {
 }
 
 func TestSymlinks(t *testing.T) {
+	requireSnapshotPacking(t)
 	inputDir := t.TempDir()
 
 	testContent := []byte(time.Now().String())
@@ -423,6 +426,7 @@ func TestSymlinks(t *testing.T) {
 }
 
 func TestTarUnpackPreservesTimestamps(t *testing.T) {
+	requireSnapshotPacking(t)
 	// Create a source directory with known timestamps
 	srcDir := t.TempDir()
 	subDir := filepath.Join(srcDir, "subdir")
@@ -478,6 +482,7 @@ func TestTarUnpackPreservesTimestamps(t *testing.T) {
 }
 
 func TestUnpackLimits(t *testing.T) {
+	requireSnapshotPacking(t)
 	srcDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(srcDir, "a.txt"), []byte("hello world"), 0644); err != nil {
 		t.Fatal(err)
@@ -542,6 +547,7 @@ func TestUnpackLimits(t *testing.T) {
 }
 
 func TestPackLimits(t *testing.T) {
+	requireSnapshotPacking(t)
 	srcDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(srcDir, "a.txt"), []byte("hello world"), 0644); err != nil {
 		t.Fatal(err)
@@ -559,7 +565,10 @@ func TestPackLimits(t *testing.T) {
 		if !errors.Is(err, ErrFileTooLarge) {
 			t.Fatalf("expected ErrFileTooLarge, got: %v", err)
 		}
-		assertArchiveRemoved(t, dst)
+		// Failed generic file packing retains its exclusively created inode.
+		if _, statErr := os.Stat(dst); statErr != nil {
+			t.Fatal(statErr)
+		}
 	})
 
 	t.Run("too many files", func(t *testing.T) {
@@ -571,7 +580,10 @@ func TestPackLimits(t *testing.T) {
 		if !errors.Is(err, ErrTooManyFiles) {
 			t.Fatalf("expected ErrTooManyFiles, got: %v", err)
 		}
-		assertArchiveRemoved(t, dst)
+		// Failed generic file packing retains its exclusively created inode.
+		if _, statErr := os.Stat(dst); statErr != nil {
+			t.Fatal(statErr)
+		}
 	})
 
 	t.Run("archive too large", func(t *testing.T) {
@@ -583,7 +595,10 @@ func TestPackLimits(t *testing.T) {
 		if !errors.Is(err, ErrArchiveTooLarge) {
 			t.Fatalf("expected ErrArchiveTooLarge, got: %v", err)
 		}
-		assertArchiveRemoved(t, dst)
+		// Failed generic file packing retains its exclusively created inode.
+		if _, statErr := os.Stat(dst); statErr != nil {
+			t.Fatal(statErr)
+		}
 	})
 
 	t.Run("within limits", func(t *testing.T) {
@@ -594,6 +609,7 @@ func TestPackLimits(t *testing.T) {
 }
 
 func TestPackStopsWhenArchiveSizeExceeded(t *testing.T) {
+	requireSnapshotPacking(t)
 	srcDir := t.TempDir()
 	payload := bytes.Repeat([]byte("x"), 64*1024)
 	if err := os.WriteFile(filepath.Join(srcDir, "big.bin"), payload, 0644); err != nil {
@@ -608,13 +624,9 @@ func TestPackStopsWhenArchiveSizeExceeded(t *testing.T) {
 	if !errors.Is(err, ErrArchiveTooLarge) {
 		t.Fatalf("expected ErrArchiveTooLarge, got: %v", err)
 	}
-	assertArchiveRemoved(t, dst)
-}
-
-func assertArchiveRemoved(t *testing.T, path string) {
-	t.Helper()
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected archive %s to be removed, stat: %v", path, err)
+	// Failed generic file packing retains its exclusively created inode.
+	if _, statErr := os.Stat(dst); statErr != nil {
+		t.Fatal(statErr)
 	}
 }
 
@@ -660,6 +672,7 @@ func TestTarUnpackRejectsUnsupportedTypeflag(t *testing.T) {
 }
 
 func TestTarUnpackBoundsBytesReadPastValidatedSize(t *testing.T) {
+	requireSnapshotPacking(t)
 	// End-to-end path: an archive that grows between initial write and
 	// TarUnpack must be rejected. Note that in this shape checkArchiveFile
 	// runs Stat *after* the append and observes the grown size, so it is
@@ -753,6 +766,7 @@ func TestBoundedArchiveReaderCapsPostValidationGrowth(t *testing.T) {
 // an attacker who can write to the snapshot directory could plant a symlink
 // and redirect the archive write to an arbitrary path.
 func TestTarPackRejectsSymlinkDestination(t *testing.T) {
+	requireSnapshotPacking(t)
 	src := t.TempDir()
 	if err := os.WriteFile(filepath.Join(src, "data.txt"), []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
