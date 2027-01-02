@@ -664,3 +664,109 @@ func TestRestoreCleanupDoesNotFollowStageReplacement(t *testing.T) {
 		t.Fatal("replacement unexpectedly removed")
 	}
 }
+
+func TestRestoreImplicitDirectoryMetadata(t *testing.T) {
+	for _, differentOwner := range []bool{false, true} {
+		t.Run(fmt.Sprintf("different-owner=%v", differentOwner), func(t *testing.T) {
+			if differentOwner && os.Geteuid() != 0 {
+				t.Skip("changing directory ownership requires root")
+			}
+			root := t.TempDir()
+			private := filepath.Join(root, "dst", "private")
+			if err := os.MkdirAll(private, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(private, "unrelated"), []byte("secret"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if differentOwner {
+				if err := os.Chown(private, 12345, 23456); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Include special mode bits, which chmod(0700) temporarily removes.
+			if err := unix.Chmod(private, 02700); err != nil {
+				t.Fatal(err)
+			}
+			var before, after unix.Stat_t
+			if err := unix.Stat(private, &before); err != nil {
+				t.Fatal(err)
+			}
+			archive := filepath.Join(root, "archive")
+			restoreTestArchive(t, archive, false,
+				&tar.Header{Name: "private/newfile", Typeflag: tar.TypeReg, Mode: 0600, Size: 8},
+				&tar.Header{Name: "new/parent/file", Typeflag: tar.TypeReg, Mode: 0600, Size: 8})
+			if err := unpackArchive(archive, filepath.Join(root, "dst"), false, TarLimits{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Stat(private, &after); err != nil {
+				t.Fatal(err)
+			}
+			if after.Mode != before.Mode || after.Uid != before.Uid || after.Gid != before.Gid {
+				t.Fatalf("implicit directory metadata changed: mode/uid/gid %o/%d/%d -> %o/%d/%d", before.Mode, before.Uid, before.Gid, after.Mode, after.Uid, after.Gid)
+			}
+			restoreTestRead(t, filepath.Join(private, "unrelated"), "secret")
+			restoreTestRead(t, filepath.Join(private, "newfile"), "restored")
+			for _, path := range []string{"new", "new/parent"} {
+				var st unix.Stat_t
+				if err := unix.Stat(filepath.Join(root, "dst", path), &st); err != nil {
+					t.Fatal(err)
+				}
+				if st.Mode&07777 != 0755 || st.Uid != uint32(os.Geteuid()) || st.Gid != uint32(os.Getegid()) {
+					t.Fatalf("new implicit directory %s: mode/uid/gid %o/%d/%d", path, st.Mode, st.Uid, st.Gid)
+				}
+			}
+		})
+	}
+}
+
+func TestRestoreRootFinalMode(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		for _, headerMode := range []int64{0, 0711} {
+			for _, explicitMode := range []uint32{0, 0750} {
+				t.Run(fmt.Sprintf("existing=%v/header=%o/explicit=%o", existing, headerMode, explicitMode), func(t *testing.T) {
+					root := t.TempDir()
+					dst := filepath.Join(root, "parent", "dst")
+					if existing {
+						if err := os.MkdirAll(dst, 0700); err != nil {
+							t.Fatal(err)
+						}
+					}
+					var headers []*tar.Header
+					if headerMode != 0 {
+						headers = append(headers, &tar.Header{Name: ".", Typeflag: tar.TypeDir, Mode: headerMode})
+					}
+					headers = append(headers, &tar.Header{Name: "file", Typeflag: tar.TypeReg, Mode: 0600, Size: 8})
+					archive := filepath.Join(root, "archive")
+					restoreTestArchive(t, archive, false, headers...)
+					f, err := os.Open(archive)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer f.Close()
+					if err := restoreArchiveToRoot(context.Background(), f, root, "parent/dst", false, TarLimits{}, cloneOptions{mode: explicitMode, uid: unsetOwner, gid: unsetOwner}); err != nil {
+						t.Fatal(err)
+					}
+					want := uint32(0755)
+					if existing {
+						want = 0700
+					}
+					if headerMode != 0 {
+						want = uint32(headerMode)
+					}
+					if explicitMode != 0 {
+						want = explicitMode
+					}
+					var st unix.Stat_t
+					if err := unix.Stat(dst, &st); err != nil {
+						t.Fatal(err)
+					}
+					if st.Mode&07777 != want {
+						t.Fatalf("root mode = %o, want %o", st.Mode&07777, want)
+					}
+					restoreTestRead(t, filepath.Join(dst, "file"), "restored")
+				})
+			}
+		}
+	}
+}

@@ -113,6 +113,7 @@ func openRestoreArchive(parent *os.File, name string, limits TarLimits) (*os.Fil
 type restoreDirectory struct {
 	identity unix.Stat_t
 	header   *tar.Header
+	created  bool
 }
 
 // A private hardlink pins each fresh regular inode without retaining an fd.
@@ -197,7 +198,8 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 		return err
 	}
 	defer unix.Close(proc)
-	root, err := openCloneRoot(mount, subdir, true)
+	var created bool
+	root, err := openCloneRootWalkCreated(mount, subdir, true, nil, nil, unix.O_RDONLY, &created)
 	if err != nil {
 		return err
 	}
@@ -222,7 +224,7 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 	}
 	defer stage.Close()
 	r := &snapshotRestorer{ctx: ctx, root: root, stage: stage, stageName: stageName,
-		dirs: map[string]*restoreDirectory{".": {identity: original}}, files: make(map[string]*restoreFile), pins: make(map[string]bool)}
+		dirs: map[string]*restoreDirectory{".": {identity: original, created: created}}, files: make(map[string]*restoreFile), pins: make(map[string]bool)}
 	cleaned := false
 	defer func() {
 		if !cleaned {
@@ -282,7 +284,9 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 	}
 	cleaned = true
 	// Children first, reopening only identity-checked rooted directories.
-	// Implicit parents get mode 0755.
+	// Only newly created implicit directories get default metadata. Preserve
+	// existing directories' original mode and ownership unless the archive
+	// explicitly supplies their metadata.
 	names := make([]string, 0, len(r.dirs))
 	for name := range r.dirs {
 		names = append(names, name)
@@ -293,15 +297,15 @@ func restoreArchiveToRoot(ctx context.Context, archive *os.File, mount, subdir s
 		h := d.header
 		if h == nil {
 			h = &tar.Header{Mode: 0755, Uid: os.Geteuid(), Gid: os.Getegid()}
+			if !d.created {
+				h.Mode = int64(d.identity.Mode & 07777)
+				h.Uid = int(d.identity.Uid)
+				h.Gid = int(d.identity.Gid)
+			}
 		}
 		if name == "." {
 			headerCopy := *h
 			h = &headerCopy
-			if d.header == nil {
-				h.Mode = int64(original.Mode & 07777)
-				h.Uid = int(original.Uid)
-				h.Gid = int(original.Gid)
-			}
 			if options.mode != 0 {
 				h.Mode = int64(options.mode)
 			}
@@ -351,7 +355,8 @@ func (r *snapshotRestorer) directory(name string) (*os.File, error) {
 	for _, part := range strings.Split(name, string(filepath.Separator)) {
 		path = filepath.Join(path, part)
 		known := r.dirs[path]
-		next, err := openCloneDirMode(int(dir.Fd()), part, known == nil, 0700)
+		var created bool
+		next, err := openCloneDirFlagsCreated(int(dir.Fd()), part, known == nil, 0700, unix.O_RDONLY, &created)
 		dir.Close()
 		if err != nil {
 			return nil, err
@@ -371,7 +376,7 @@ func (r *snapshotRestorer) directory(name string) (*os.File, error) {
 				next.Close()
 				return nil, err
 			}
-			r.dirs[path] = &restoreDirectory{identity: identity}
+			r.dirs[path] = &restoreDirectory{identity: identity, created: created}
 		}
 		dir = next
 	}
