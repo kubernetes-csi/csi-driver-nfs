@@ -111,6 +111,12 @@ func openRestoreArchive(parent *os.File, name string, limits TarLimits) (*os.Fil
 	return f, nil
 }
 
+// Bound implicit-parent expansion independently of archive entry limits. Each
+// directory retains its full path for identity-checked reopening, so an entry
+// otherwise costs quadratic memory in its depth (even with MaxFiles == 1).
+// At most 256 prefixes retain at most 256 times the bounded header name bytes.
+const maxRestoreDirectoryDepth = 256
+
 type restoreDirectory struct {
 	identity unix.Stat_t
 	header   *tar.Header
@@ -398,6 +404,11 @@ func validateRestoreTail(reader io.Reader) error {
 // by a same-identity writer or an untrustworthy NFS server.
 func (r *snapshotRestorer) directory(name string) (*os.File, error) {
 	name = filepath.Clean(name)
+	// Reject before opening, creating or changing any parent. Check before
+	// splitting too, so a hostile name cannot allocate a huge component slice.
+	if name != "." && strings.Count(name, string(filepath.Separator))+1 > maxRestoreDirectoryDepth {
+		return nil, fmt.Errorf("snapshot directory depth exceeds limit of %d", maxRestoreDirectoryDepth)
+	}
 	dir, err := openCloneDir(int(r.root.Fd()), ".", false)
 	if err != nil {
 		return nil, err

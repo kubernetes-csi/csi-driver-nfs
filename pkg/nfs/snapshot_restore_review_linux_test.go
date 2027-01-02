@@ -386,3 +386,47 @@ func TestRestoreReviewTailCancellation(t *testing.T) {
 		t.Fatalf("trailing padding cancellation: reads=%d, error=%v", reader.reads, err)
 	}
 }
+
+// A single PAX name must not create an unbounded implicit-parent chain, even
+// when it is the only archive entry and no user-configured limits are enabled.
+func TestRestoreReviewDirectoryDepth(t *testing.T) {
+	for _, compression := range []bool{false, true} {
+		for _, maxFiles := range []int64{0, 1} {
+			for _, tc := range []struct {
+				name      string
+				depth     int
+				kind      byte
+				wantError bool
+			}{
+				{"file-at-boundary", 256, tar.TypeReg, false},
+				{"directory-at-boundary", 256, tar.TypeDir, false},
+				{"file-over-boundary", 257, tar.TypeReg, true},
+				{"directory-over-boundary", 257, tar.TypeDir, true},
+				{"deep-pax-file", 16384, tar.TypeReg, true},
+			} {
+				t.Run(fmt.Sprintf("%s/gzip=%v/maxFiles=%d", tc.name, compression, maxFiles), func(t *testing.T) {
+					root := t.TempDir()
+					archive, dst := filepath.Join(root, "archive"), filepath.Join(root, "dst")
+					name := strings.TrimSuffix(strings.Repeat("a/", tc.depth), "/")
+					if tc.kind == tar.TypeReg {
+						name += "/file"
+					}
+					restoreTestArchive(t, archive, compression, &tar.Header{Name: name, Typeflag: tc.kind, Mode: 0755, Format: tar.FormatPAX})
+					err := TarUnpack(archive, dst, compression, TarLimits{MaxFiles: maxFiles})
+					if tc.wantError {
+						if err == nil || !strings.Contains(err.Error(), "directory depth exceeds limit") {
+							t.Fatalf("restore error = %v, want directory depth limit", err)
+						}
+						if _, err := os.Stat(filepath.Join(dst, "a")); !os.IsNotExist(err) {
+							t.Fatalf("over-depth entry traversed its first parent: %v", err)
+						}
+					} else if err != nil {
+						t.Fatal(err)
+					} else if _, err := os.Stat(filepath.Join(dst, name)); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+		}
+	}
+}
