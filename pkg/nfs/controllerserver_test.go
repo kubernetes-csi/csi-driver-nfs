@@ -1751,6 +1751,71 @@ func TestCopyVolumeFromUncompressedSnapshot(t *testing.T) {
 	}
 }
 
+// The owner is applied after the restore, so the volume must still be mounted.
+func TestCreateVolumeFromSnapshotWithOwner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uid/gid chown is not supported on Windows")
+	}
+	workDir := t.TempDir()
+	mounter := &mount.FakeMounter{}
+	driver := NewDriver(&DriverOptions{WorkingMountDir: workDir, MountPermissions: 0777})
+	driver.ns = NewNodeServer(driver, mounter)
+	cs := NewControllerServer(driver)
+
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "file"), []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	snapDir := filepath.Join(workDir, "snap", "snap")
+	if err := os.MkdirAll(snapDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := TarPack(src, filepath.Join(snapDir, "src-vol.tar"), false, TarLimits{}); err != nil {
+		t.Fatal(err)
+	}
+
+	origFileOwner, origChownPath := fileOwnerFn, chownPathFn
+	defer func() { fileOwnerFn, chownPathFn = origFileOwner, origChownPath }()
+	fileOwnerFn = func(string) (int, int, error) { return 0, 0, nil }
+	chowned := false
+	chownPathFn = func(path string, uid, gid int) error {
+		chowned = true
+		if want := filepath.Join(workDir, testCSIVolume, testCSIVolume); path != want || uid != 777 || gid != 778 {
+			t.Errorf("chown %s to %d:%d, want %s to 777:778", path, uid, gid, want)
+		}
+		notMounted, err := mounter.IsLikelyNotMountPoint(filepath.Join(workDir, testCSIVolume))
+		if err != nil || notMounted {
+			t.Errorf("volume is not mounted when its owner is set (err: %v)", err)
+		}
+		return nil
+	}
+
+	_, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+		Name: testCSIVolume,
+		VolumeCapabilities: []*csi.VolumeCapability{{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+		}},
+		Parameters: map[string]string{paramServer: testServer, paramShare: testBaseDir, paramUID: "777", paramGID: "778"},
+		VolumeContentSource: &csi.VolumeContentSource{
+			Type: &csi.VolumeContentSource_Snapshot{
+				Snapshot: &csi.VolumeContentSource_SnapshotSource{
+					SnapshotId: testServer + "#" + testBaseDir + "#snap#snap#src-vol",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !chowned {
+		t.Error("the owner was not set")
+	}
+	if len(mounter.MountPoints) != 0 {
+		t.Errorf("volumes are still mounted after CreateVolume: %v", mounter.MountPoints)
+	}
+}
+
 func TestCopyFromSnapshotEnforcesFileSizeLimit(t *testing.T) {
 	srcPath := "/tmp/snapshot-limit-test/snapshot-limit-test"
 	if err := os.MkdirAll(srcPath, 0777); err != nil {
