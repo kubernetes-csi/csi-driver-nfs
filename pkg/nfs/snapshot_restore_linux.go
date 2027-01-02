@@ -504,7 +504,15 @@ func (r *snapshotRestorer) metadata(file *os.File, h *tar.Header, symlink bool) 
 		if atime.IsZero() {
 			atime = h.ModTime
 		}
-		st := &unix.Stat_t{Atim: unix.NsecToTimespec(atime.UnixNano()), Mtim: unix.NsecToTimespec(h.ModTime.UnixNano())}
+		accessTime, err := unix.TimeToTimespec(atime)
+		if err != nil {
+			return fmt.Errorf("converting archive access time: %w", err)
+		}
+		modTime, err := unix.TimeToTimespec(h.ModTime)
+		if err != nil {
+			return fmt.Errorf("converting archive modification time: %w", err)
+		}
+		st := &unix.Stat_t{Atim: accessTime, Mtim: modTime}
 		if err := cloneTimes(int(file.Fd()), st, symlink, unix.UtimesNanoAt); err != nil {
 			return err
 		}

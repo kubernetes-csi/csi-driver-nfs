@@ -827,3 +827,62 @@ func TestRestoreCancelsDuringFileCopy(t *testing.T) {
 	}
 	restoreTestNoTemps(t, root)
 }
+
+func TestRestorePAXExtendedTimestamps(t *testing.T) {
+	for _, year := range []int{1600, 2300} {
+		for _, accessTimeSet := range []bool{false, true} {
+			t.Run(fmt.Sprintf("year=%d/access-time=%v", year, accessTimeSet), func(t *testing.T) {
+				root := t.TempDir()
+				mtime := time.Date(year, time.January, 2, 3, 4, 5, 123456789, time.UTC)
+				atime := mtime
+				if accessTimeSet {
+					atime = mtime.Add(2*time.Hour + 17*time.Nanosecond)
+				}
+				mt, modErr := unix.TimeToTimespec(mtime)
+				at, accessErr := unix.TimeToTimespec(atime)
+				if modErr == nil && accessErr == nil {
+					// Some filesystems clamp old/future times even on 64-bit hosts.
+					// Check support independently so clamps cannot hide conversion bugs.
+					probe := filepath.Join(root, "probe")
+					if err := os.WriteFile(probe, nil, 0600); err != nil {
+						t.Fatal(err)
+					}
+					if err := unix.UtimesNanoAt(unix.AT_FDCWD, probe, []unix.Timespec{at, mt}, 0); err != nil {
+						t.Skipf("filesystem does not support test timestamp: %v", err)
+					}
+					var st unix.Stat_t
+					if err := unix.Stat(probe, &st); err != nil {
+						t.Fatal(err)
+					}
+					if st.Atim != at || st.Mtim != mt {
+						t.Skipf("filesystem clamps year %d timestamps", year)
+					}
+				}
+				h := &tar.Header{Name: "file", Typeflag: tar.TypeReg, Format: tar.FormatPAX, Mode: 0600, Size: 8, ModTime: mtime}
+				if accessTimeSet {
+					h.AccessTime = atime
+				}
+				archive := filepath.Join(root, "archive")
+				restoreTestArchive(t, archive, false, h)
+				dst := filepath.Join(root, "dst")
+				err := unpackArchive(archive, dst, false, TarLimits{})
+				if modErr != nil || accessErr != nil {
+					if !errors.Is(err, unix.ERANGE) {
+						t.Fatalf("restore error = %v, want timestamp range error", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				var st unix.Stat_t
+				if err := unix.Stat(filepath.Join(dst, "file"), &st); err != nil {
+					t.Fatal(err)
+				}
+				if st.Atim != at || st.Mtim != mt {
+					t.Fatalf("restored atime/mtime = %v/%v, want %v/%v", st.Atim, st.Mtim, at, mt)
+				}
+			})
+		}
+	}
+}
