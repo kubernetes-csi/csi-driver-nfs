@@ -50,6 +50,8 @@ Name | Meaning | Available Value | Mandatory | Default value
 `--max-snapshot-archive-size` | maximum snapshot archive file size in bytes. `0` means unlimited. | integer | No | `0`
 `--max-snapshot-file-size` | maximum uncompressed size in bytes of any file in a snapshot archive. `0` means unlimited. | integer | No | `0`
 `--max-snapshot-files` | maximum number of entries (files, directories, and symlinks) in a snapshot archive. `0` means unlimited. | integer | No | `0`
+`--sidecar-gid` | group that can connect to the CSI socket and write to `--registration-dir`, so that the sidecars can run as non-root. Mount the CSI socket directory read-only in all sidecars when using this option. `0` means only root can. | integer | No | `0`
+`--registration-dir` | directory where `node-driver-registrar` creates its socket. It is given to `--sidecar-gid`. | string | No | ""
 
 > **Note:** When `--enable-snapshot-compression=false`, snapshots are stored without gzip compression (using `.tar` format instead of `.tar.gz`). This can significantly speed up snapshot creation and restoration for volumes containing already-compressed data. The driver automatically detects the archive format when restoring from a snapshot, ensuring backward compatibility with existing compressed snapshots.
 

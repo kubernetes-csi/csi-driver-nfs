@@ -41,6 +41,8 @@ type DriverOptions struct {
 	MaxSnapshotArchiveSize       int64
 	MaxSnapshotFileSize          int64
 	MaxSnapshotFiles             int64
+	SidecarGID                   int
+	RegistrationDir              string
 }
 
 type Driver struct {
@@ -57,6 +59,8 @@ type Driver struct {
 	maxSnapshotArchiveSize    int64
 	maxSnapshotFileSize       int64
 	maxSnapshotFiles          int64
+	sidecarGID                int
+	registrationDir           string
 
 	//ids *identityServer
 	ns          *NodeServer
@@ -114,6 +118,8 @@ func NewDriver(options *DriverOptions) *Driver {
 		maxSnapshotArchiveSize:       options.MaxSnapshotArchiveSize,
 		maxSnapshotFileSize:          options.MaxSnapshotFileSize,
 		maxSnapshotFiles:             options.MaxSnapshotFiles,
+		sidecarGID:                   options.SidecarGID,
+		registrationDir:              options.RegistrationDir,
 		defaultOnDeletePolicy:        options.DefaultOnDeletePolicy,
 	}
 
@@ -182,7 +188,7 @@ func (n *Driver) Run(testMode bool) {
 		mounter = mounter.(mount.MounterForceUnmounter)
 	}
 	n.ns = NewNodeServer(n, mounter)
-	s := NewNonBlockingGRPCServer()
+	s := NewNonBlockingGRPCServer(n.sidecarGID, n.registrationDir)
 	s.Start(n.endpoint,
 		NewDefaultIdentityServer(n),
 		// NFS plugin has not implemented ControllerServer

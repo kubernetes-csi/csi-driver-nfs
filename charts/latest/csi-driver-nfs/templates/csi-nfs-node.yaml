@@ -59,14 +59,9 @@ spec:
             - --v=2
           imagePullPolicy: {{ .Values.image.livenessProbe.pullPolicy }}
           volumeMounts:
-            - name: socket-dir
-              mountPath: /csi
+            {{- include "nfs.sidecarSocketMount" . | nindent 12 }}
           resources: {{- toYaml .Values.node.resources.livenessProbe | nindent 12 }}
-          securityContext:
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop:
-              - ALL
+          securityContext: {{- include "nfs.sidecarSecurityContext" (dict "root" . "defaults" (dict "readOnlyRootFilesystem" true)) | nindent 12 }}
         - name: node-driver-registrar
 {{- if hasPrefix "/" .Values.image.nodeDriverRegistrar.repository }}
           image: "{{ .Values.image.baseRepo }}{{ .Values.image.nodeDriverRegistrar.repository }}:{{ .Values.image.nodeDriverRegistrar.tag }}"
@@ -90,8 +85,7 @@ spec:
                   fieldPath: spec.nodeName
           imagePullPolicy: {{ .Values.image.nodeDriverRegistrar.pullPolicy }}
           volumeMounts:
-            - name: socket-dir
-              mountPath: /csi
+            {{- include "nfs.sidecarSocketMount" . | nindent 12 }}
             - name: registration-dir
               mountPath: /registration
 {{- if .Values.nodeDriverRegistrar.livenessProbe.enabled }}
@@ -110,10 +104,7 @@ spec:
             failureThreshold: {{ .Values.nodeDriverRegistrar.livenessProbe.failureThreshold }}
 {{- end }}
           resources: {{- toYaml .Values.node.resources.nodeDriverRegistrar | nindent 12 }}
-          securityContext:
-            capabilities:
-              drop:
-              - ALL
+          securityContext: {{- include "nfs.sidecarSecurityContext" (dict "root" . "defaults" dict) | nindent 12 }}
         - name: nfs
           securityContext:
             privileged: true
@@ -133,6 +124,10 @@ spec:
             - "--endpoint=$(CSI_ENDPOINT)"
             - "--drivername={{ .Values.driver.name }}"
             - "--mount-permissions={{ .Values.driver.mountPermissions }}"
+{{- with (.Values.sidecarSecurityContext | default dict).runAsGroup }}
+            - "--sidecar-gid={{ int64 . }}"
+            - "--registration-dir=/registration"
+{{- end }}
           env:
             - name: NODE_ID
               valueFrom:
@@ -156,6 +151,10 @@ spec:
             - name: pods-mount-dir
               mountPath: {{ .Values.kubeletDir }}/pods
               mountPropagation: "Bidirectional"
+            {{- if (.Values.sidecarSecurityContext | default dict).runAsGroup }}
+            - name: registration-dir
+              mountPath: /registration
+            {{- end }}
             {{- if .Values.feature.propagateHostMountOptions }}
             - name: host-nfsmount-conf
               mountPath: /etc/nfsmount.conf
@@ -173,8 +172,13 @@ spec:
             path: {{ .Values.kubeletDir }}/pods
             type: Directory
         - hostPath:
+            {{- if (.Values.sidecarSecurityContext | default dict).runAsGroup }}
+            path: {{ .Values.kubeletDir }}/plugins_registry/{{ .Values.driver.name }}
+            type: DirectoryOrCreate
+            {{- else }}
             path: {{ .Values.kubeletDir }}/plugins_registry
             type: Directory
+            {{- end }}
           name: registration-dir
         {{- if .Values.feature.propagateHostMountOptions }}
         - hostPath:

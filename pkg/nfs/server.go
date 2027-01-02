@@ -39,14 +39,19 @@ type NonBlockingGRPCServer interface {
 	ForceStop()
 }
 
-func NewNonBlockingGRPCServer() NonBlockingGRPCServer {
-	return &nonBlockingGRPCServer{}
+// NewNonBlockingGRPCServer creates a server. If sidecarGID is not 0, that group can connect to
+// the server's socket and write to registrationDir, where node-driver-registrar creates its own
+// socket. An empty registrationDir is skipped.
+func NewNonBlockingGRPCServer(sidecarGID int, registrationDir string) NonBlockingGRPCServer {
+	return &nonBlockingGRPCServer{sidecarGID: sidecarGID, registrationDir: registrationDir}
 }
 
 // NonBlocking server
 type nonBlockingGRPCServer struct {
-	wg     sync.WaitGroup
-	server *grpc.Server
+	wg              sync.WaitGroup
+	server          *grpc.Server
+	sidecarGID      int
+	registrationDir string
 }
 
 func (s *nonBlockingGRPCServer) Start(endpoint string, ids csi.IdentityServer, cs csi.ControllerServer, ns csi.NodeServer, testMode bool) {
@@ -82,7 +87,7 @@ func (s *nonBlockingGRPCServer) serve(endpoint string, ids csi.IdentityServer, c
 		}
 	}
 
-	listener, err := net.Listen(proto, addr)
+	listener, err := s.listen(proto, addr)
 	if err != nil {
 		klog.Fatalf("Failed to listen: %v", err)
 	}
@@ -120,4 +125,34 @@ func (s *nonBlockingGRPCServer) serve(endpoint string, ids csi.IdentityServer, c
 	if err != nil {
 		klog.Fatalf("Failed to serve grpc server: %v", err)
 	}
+}
+
+func (s *nonBlockingGRPCServer) listen(proto, addr string) (net.Listener, error) {
+	// node-driver-registrar creates its socket once it can connect to this one,
+	// so its directory has to be ready first.
+	if s.sidecarGID != 0 && s.registrationDir != "" {
+		if err := shareWithGroup(s.registrationDir, s.sidecarGID, 0770); err != nil {
+			return nil, err
+		}
+	}
+
+	listener, err := net.Listen(proto, addr)
+	if err != nil {
+		return nil, err
+	}
+	if s.sidecarGID != 0 && proto == "unix" {
+		if err := shareWithGroup(addr, s.sidecarGID, 0660); err != nil {
+			listener.Close()
+			return nil, err
+		}
+	}
+	return listener, nil
+}
+
+// shareWithGroup gives path to group gid with the given mode and keeps its owner.
+func shareWithGroup(path string, gid int, mode os.FileMode) error {
+	if err := os.Chown(path, -1, gid); err != nil {
+		return err
+	}
+	return os.Chmod(path, mode)
 }

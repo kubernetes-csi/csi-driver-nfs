@@ -39,6 +39,8 @@ var (
 	maxSnapshotArchiveSize       = flag.Int64("max-snapshot-archive-size", 0, "maximum snapshot archive file size in bytes (0 = unlimited)")
 	maxSnapshotFileSize          = flag.Int64("max-snapshot-file-size", 0, "maximum uncompressed size in bytes of any file in a snapshot archive (0 = unlimited)")
 	maxSnapshotFiles             = flag.Int64("max-snapshot-files", 0, "maximum number of entries in a snapshot archive (0 = unlimited)")
+	sidecarGID                   = flag.Int("sidecar-gid", 0, "group that can connect to the CSI socket and write to registration-dir, so that the sidecars can run as non-root (0 = root only)")
+	registrationDir              = flag.String("registration-dir", "", "directory where node-driver-registrar creates its socket, given to sidecar-gid")
 )
 
 func main() {
@@ -72,6 +74,8 @@ func handle() {
 		MaxSnapshotArchiveSize:       *maxSnapshotArchiveSize,
 		MaxSnapshotFileSize:          *maxSnapshotFileSize,
 		MaxSnapshotFiles:             *maxSnapshotFiles,
+		SidecarGID:                   *sidecarGID,
+		RegistrationDir:              *registrationDir,
 	}
 	d := nfs.NewDriver(&driverOptions)
 	d.Run(false)
