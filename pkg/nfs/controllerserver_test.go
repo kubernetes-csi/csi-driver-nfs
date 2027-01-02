@@ -1762,15 +1762,29 @@ func TestCreateVolumeFromSnapshotWithOwner(t *testing.T) {
 	driver.ns = NewNodeServer(driver, mounter)
 	cs := NewControllerServer(driver)
 
-	src := t.TempDir()
-	if err := os.WriteFile(filepath.Join(src, "file"), []byte("data"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	snapDir := filepath.Join(workDir, "snap", "snap")
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := TarPack(src, filepath.Join(snapDir, "src-vol.tar"), false, TarLimits{}); err != nil {
+	// This tests restore, which also works on macOS. Build the fixture directly
+	// rather than using TarPack, which requires Linux descriptor-relative operations.
+	archive, err := os.Create(filepath.Join(snapDir, "src-vol.tar"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = archive.Close() })
+	tw := tar.NewWriter(archive)
+	const content = "data"
+	if err := tw.WriteHeader(&tar.Header{Name: "file", Mode: 0600, Size: int64(len(content))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte(content)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1783,6 +1797,9 @@ func TestCreateVolumeFromSnapshotWithOwner(t *testing.T) {
 		if want := filepath.Join(workDir, testCSIVolume, testCSIVolume); path != want || uid != 777 || gid != 778 {
 			t.Errorf("chown %s to %d:%d, want %s to 777:778", path, uid, gid, want)
 		}
+		if data, err := os.ReadFile(filepath.Join(path, "file")); err != nil || string(data) != content {
+			t.Errorf("snapshot content before chown = %q, err = %v, want %q", data, err, content)
+		}
 		notMounted, err := mounter.IsLikelyNotMountPoint(filepath.Join(workDir, testCSIVolume))
 		if err != nil || notMounted {
 			t.Errorf("volume is not mounted when its owner is set (err: %v)", err)
@@ -1790,7 +1807,7 @@ func TestCreateVolumeFromSnapshotWithOwner(t *testing.T) {
 		return nil
 	}
 
-	_, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+	_, err = cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
 		Name: testCSIVolume,
 		VolumeCapabilities: []*csi.VolumeCapability{{
 			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
