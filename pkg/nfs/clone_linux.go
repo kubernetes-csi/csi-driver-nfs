@@ -129,6 +129,12 @@ func openCloneRootAvoiding(mount, subdir string, create bool, source *unix.Stat_
 // on error. Only ancestors within the trusted mount are collected: never walk
 // upwards through ".." beyond that confinement boundary.
 func openCloneRootWalk(mount, subdir string, create bool, source *unix.Stat_t, ancestors *[]*os.File) (*os.File, error) {
+	return openCloneRootWalkFlags(mount, subdir, create, source, ancestors, unix.O_RDONLY)
+}
+
+// Publication parents need only write/search access; traversal roots still need
+// readable descriptors for enumeration, ACLs, and metadata operations.
+func openCloneRootWalkFlags(mount, subdir string, create bool, source *unix.Stat_t, ancestors *[]*os.File, flags int) (*os.File, error) {
 	// Do not clean away dot-dot before validation. Absolute subdirectories and
 	// traversal are never valid even if the final result would be inside mount.
 	if subdir == "" || strings.HasPrefix(subdir, "/") {
@@ -188,6 +194,9 @@ func openCloneRootWalk(mount, subdir string, create bool, source *unix.Stat_t, a
 			dir.Close()
 			return nil, err
 		}
+	}
+	if flags == unix.O_PATH {
+		return dir, nil
 	}
 	// Reopen the pinned directory itself, never its replaceable pathname.
 	// fchmod and the fd-based ACL calls do not work on an O_PATH handle.

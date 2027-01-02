@@ -9,7 +9,7 @@ Name | Meaning | Example Value | Mandatory | Default value
 server | NFS Server address | domain name `nfs-server.default.svc.cluster.local` <br>or IP address `127.0.0.1` | Yes |
 share | NFS share path | `/` | Yes |
 subDir | sub directory under nfs share |  | No | if sub directory does not exist, this driver would create a new one
-mountPermissions | mounted folder permissions. The default is `0`, if set as non-zero, driver will perform `chmod` after mount. See [When to set `mountPermissions`](#when-to-set-mountpermissions) below. |  | No |
+mountPermissions | Permissions for the mounted directory. A nonzero value enables `chmod` after writable mounts. The default is `0` (no `chmod`). See [When to set `mountPermissions`](#when-to-set-mountpermissions) below. |  | No |
 uid | numeric user ID to `chown` the newly created subdirectory to in `CreateVolume` (Linux only). Omit to leave ownership unchanged (typically root, subject to NFS squash). See [When to set `uid`/`gid`](#when-to-set-uidgid) below. | `"243"` | No |
 gid | numeric group ID to `chown` the newly created subdirectory to in `CreateVolume` (Linux only). Omit to leave group unchanged. See [When to set `uid`/`gid`](#when-to-set-uidgid) below. Kubelet `fsGroup` overwrites this GID at mount if the pod sets it. | `"243"` | No |
 onDelete | when volume is deleted, keep the directory if it's `retain` | `delete`(default), `retain`, `archive`  | No | `delete`
@@ -28,7 +28,7 @@ Name | Meaning | Example Value | Mandatory | Default value
 volumeHandle | Specify a value the driver can use to uniquely identify the share in the cluster. | A recommended way to produce a unique value is to combine the nfs-server address, sub directory name and share name: `{nfs-server-address}#{share-name}#{sub-dir-name}`. | Yes |
 volumeAttributes.server | NFS Server address | domain name `nfs-server.default.svc.cluster.local` <br>or IP address `127.0.0.1` | Yes |
 volumeAttributes.share | NFS share path | `/` |  Yes  |
-volumeAttributes.mountPermissions | mounted folder permissions. The default is `0`, if set as non-zero, driver will perform `chmod` after mount. See [When to set `mountPermissions`](#when-to-set-mountpermissions) below. |  | No |
+volumeAttributes.mountPermissions | Permissions for the mounted directory. A nonzero value enables `chmod` after writable mounts. The default is `0` (no `chmod`). See [When to set `mountPermissions`](#when-to-set-mountpermissions) below. |  | No |
 volumeAttributes.uid | numeric user ID to `chown` the mount directory to in writable `NodePublishVolume` (static PVs have no `CreateVolume`; Linux only; read-only publishes skip `chown`). See [When to set `uid`/`gid`](#when-to-set-uidgid) below. | `"243"` | No |
 volumeAttributes.gid | numeric group ID to `chown` the mount directory to in writable `NodePublishVolume` (Linux only; read-only publishes skip `chown`). See [When to set `uid`/`gid`](#when-to-set-uidgid) below. Kubelet `fsGroup` overwrites this GID at mount if the pod sets it. | `"243"` | No |
 
@@ -61,7 +61,7 @@ Name | Meaning | Available Value | Mandatory | Default value
 > - `--max-snapshot-file-size` caps the uncompressed size of any single regular file.
 > - `--max-snapshot-files` caps the number of archive entries (files, directories, and symlinks). It does not cap extracted bytes: one entry can still be an arbitrarily large file.
 >
-> Bounding extracted regular-file bytes requires `--max-snapshot-file-size`. `--max-snapshot-files` only limits how many entries are created. If any of these limits is set, the driver uses the Go tar implementation even when `--use-tar-command-in-snapshot=true`.
+> Bounding extracted regular-file bytes requires `--max-snapshot-file-size`. `--max-snapshot-files` only limits how many entries are created. Snapshot creation always uses the Go tar implementation, including when `--use-tar-command-in-snapshot=true`. That option still selects external tar for restore when no limits are configured.
 
 ### Tips
 #### When to set `mountPermissions`
@@ -77,7 +77,7 @@ If your pods run as **non-root** and get `Permission denied` when writing to the
    ```
    > Prerequisites: the `CSIDriver` object must advertise `fsGroupPolicy: File` (the driver ships this by default — see [`deploy/example/fsgroup/README.md`](../deploy/example/fsgroup/README.md)), and the NFS export must allow the kubelet-issued `chown`/`chgrp` on the mount root (i.e. `no_root_squash`, or a `squash_uid` that owns the share). Root-squashed exports may reject the ownership change and surface as a mount failure instead of a write failure.
 2. **Relax the umask on the CSI controller process** so newly created sub-directories are group-writable. Lower the umask of the CSI controller container (e.g. wrap the entrypoint with `umask 002` in the container `command`) so subsequent `MkdirAll(0777)` calls stay at `0775`/`0777`. This is a per-directory fix and only affects sub-directories created after the change.
-3. **Set `mountPermissions` as a last resort.** The driver will `chmod` the mount root to the given mode after each mount. Where to set it depends on how the driver is deployed / how the volume is provisioned:
+3. **Set `mountPermissions` as a last resort.** The driver will `chmod` the mount root to the given mode after each writable mount. `NodePublishVolume` skips both `chmod` and `chown` for read-only mounts. A read-only CSI request takes precedence over `rw` in the mount options. Where to set `mountPermissions` depends on how the driver is deployed and how the volume is provisioned:
    - **Cluster-wide default** — set it once in the Helm chart. `driver.mountPermissions` in `values.yaml` is threaded into the `--mount-permissions` flag on both the controller and node DaemonSet (`charts/latest/csi-driver-nfs/templates/csi-nfs-{controller,node}.yaml`), so every volume served by that driver install picks it up:
      ```yaml
      driver:
@@ -169,3 +169,15 @@ parameters:
   csi.storage.k8s.io/snapshotter-secret-name: "mount-options"
   csi.storage.k8s.io/snapshotter-secret-namespace: "default"
 ```
+
+### Snapshot creation and retries
+
+Snapshot creation on Linux uses descriptor-relative source traversal and destination operations. It requires accessible `/proc/self/fd`, but not hard links or `RENAME_NOREPLACE`. Source symlinks are archived as links; symlinks in the source-root or destination-directory path are not followed. Other operating systems return an unsupported-operation error for creation. Restore behavior is unchanged.
+
+The driver completes and closes one archive in a private staging directory, then publishes the nonempty snapshot directory with ordinary directory rename. Existing nonempty directories, files and symlinks are not replaced. **Empty destination directories may be replaced**, including their inode, ownership, mode and ACLs. The conventional `.tar` or `.tar.gz` name and archive format remain compatible with restore. No completion marker or hard link is required.
+
+The archive root's PAX metadata records the snapshot and full source volume IDs. Retries require exactly one conventional archive and validate its complete stream and identity, reusing the original compression format even after configuration changes. A different identity, unrelated entry, both archive formats, or incomplete output returns a conflict without overwriting it. Retry validation limits decompressed tar headers and extended PAX/GNU metadata to 1 MiB per entry, independently of file payload limits, to bound hidden metadata chains even in compressed archives. Destination validation precedes source mounting, so ready retries do not require the source to still exist. Legacy archives without full request identity remain restorable but cannot establish a matching create retry and return `AlreadyExists`.
+
+The private outer staging directory must be inaccessible to untrusted export users. Mode 0700 does **not** isolate clients sharing the driver's effective NFS identity (including shared root-squash mappings), or protect against a privileged server. Those actors can modify staged and completed data; identity metadata is not authenticated provenance. Do not modify completed snapshots.
+
+Cleanup never removes a final snapshot on failure. Empty `.csi-snapshot-stage-*` siblings are deliberately retained because their names can be replaced through a writable export parent. An ordinary losing publisher reclaims its own candidate only after an additional acknowledged rename inside its private stage and a matching inode check prove it is still unpublished. Failed or ambiguous publication/cleanup claims can leave a complete staging candidate; later requests do not inspect or delete these siblings. Administrative cleanup must exclude active requests and treat these names as untrusted. Directory fsync durability and automatic crash recovery are not promised. As before, tar creation is not a point-in-time filesystem snapshot: applications must coordinate source writes when consistency is required.
